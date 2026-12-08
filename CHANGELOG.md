@@ -18,6 +18,9 @@ parsers fail closed. Everything else is additive. Not yet verified against a liv
 
 ### Added
 - **REST GET retry setting `maxGetRetries`** (see the DEFAULT CHANGE under Changed): integer 0-10, default 3, `0` turns it off.
+  `undefined` or `null` means the default; any other value (negative, a fraction, above 10, a non-number) throws `ValidationError`
+  from the `Config` constructor, and the message never contains the value. `RequestOptions.retry: false` on a GET turns off every
+  retry for that call (502 / 503 / 504 and connection errors as well as timeouts).
   `RequestOptions.signal` (an `AbortSignal`) cancels a REST call and stops the wait between GET retries (the wait after an
   HTTP 429 is not interrupted). A cancelled call fails with an `SSIError` whose code is `ERR_CANCELED`.
 - **`ForbiddenError`** (extends `AuthenticationError`): thrown for HTTP 403 on REST and for a `{"code":403}` refusal on the
@@ -40,6 +43,8 @@ parsers fail closed. Everything else is additive. Not yet verified against a liv
 - **`subscribeWithAck`** on the trading WebSocket: `TradingWSClient.subscribeWithAck(channel, topics, { timeoutMs? })`,
   `TradingWSService.subscribeOrderEventsWithAck(accountNo, options?)` and `subscribePortfolioEventsWithAck(accountNo, options?)`.
   They wait for the server's ack and return `SubscribeAckResult { method, channel, status, message, subscribed, rejected[], partial, unparsed? }`.
+  The types `SubscribeAckResult`, `SubscribeAckRejection` (one entry of `rejected[]`), `SubscribeRejectCategory` and
+  `SubscribeAckOptions` (`{ timeoutMs? }`) are exported from the package entry.
   - `status` is only `ok` or `error` (case-insensitive, trimmed, returned in lower case). `error`, or any other value
     (missing, empty, too long, control characters, `denied`...), throws `TradingWSError` (`errorCode` `SUBSCRIBE_ERROR`).
     No ack within `timeoutMs` (default `requestTimeoutMs`) or a close while waiting throws `WebSocketError`.
@@ -57,7 +62,7 @@ parsers fail closed. Everything else is additive. Not yet verified against a liv
   (`subscribeOrderEvents`). `batchNewOrders` / `batchCancelOrders` are unchanged and still return the raw response.
   The REST `Trading.placeBatchOrders` / `cancelBatchOrders` keep their older `Boolean(...)` parsing of `success`, so there the text `"false"` is still read as true.
 - **`fcoOrderBook(fcoId, pageIndex?, pageSize?)`** on the trading WebSocket takes optional paging (defaults 1 and 10, as before). `undefined` or `null` uses the defaults; any other value that is not an integer >= 1 throws `ValidationError` before sending.
-  A value that is not an integer >= 1 throws `ValidationError` before anything is sent. The SDK sets no upper bound for `pageSize` (the server validator has none).
+  The SDK sets no upper bound for `pageSize` (the server validator has none).
 - `PortfolioService`: the four position methods take `options?: { querySummary?: boolean }` (default `true`), and
   `getTodayOrders` / `getHistoricalOrders` take `options?: { symbol?, orderStatus? }` (not sent when empty). A non-boolean
   `querySummary` or a non-string `symbol` / `orderStatus` throws `ValidationError`. Old calls are unchanged. The values go to the server as given.

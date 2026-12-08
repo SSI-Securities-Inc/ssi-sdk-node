@@ -57,6 +57,17 @@ export function requireNonNegativeInt(value: unknown, field: string): number {
   return n;
 }
 
+/**
+ * Assert that `value` is a safe integer >= 1 (a page number or page size). The message names the
+ * field only, never the value.
+ */
+export function requirePositiveInt(value: unknown, field: string): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) {
+    throw new ValidationError(`${field} must be an integer >= 1`);
+  }
+  return value;
+}
+
 /** Validate that a value is in an allowed set. */
 export function requireIn<T>(value: T, allowed: Iterable<T>, field: string): T {
   const set = new Set(allowed);

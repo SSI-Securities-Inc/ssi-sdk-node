@@ -10,13 +10,15 @@ import {
   WS_ROUTE_ERROR,
   WS_TOKEN_REFRESH_LEAD_MS,
 } from '../constants.js';
-import { AuthenticationError, WebSocketError } from '../exceptions.js';
+import { AuthenticationError, ForbiddenError, WebSocketError } from '../exceptions.js';
 import { createLogger } from '../utils/logger.js';
 import { abortableSleep } from '../utils/retry.js';
+import { CloseInfo, logClose, makeCloseInfo, normalizeClose, notifyClose } from './closeInfo.js';
 import { maskBearer, safeUrl } from '../utils/redact.js';
 import {
   Frame,
   ackErrorCategory,
+  ackPartialRejection,
   decodeMessage,
   routesOf,
   splitRequest,
@@ -28,8 +30,9 @@ import {
   SubscriptionBook,
   backoffDelay,
   classifyRejection,
-  msUntilRefresh,
   rateLimitWait,
+  refreshGapWait,
+  refreshWait,
 } from './reconnect.js';
 
 export type MessageHandler = (message: Frame) => void | Promise<void>;
@@ -42,7 +45,11 @@ export interface WsConnection {
   send(data: string): Promise<void>;
   close(): void;
   onMessage(callback: (raw: string) => void): void;
-  onClose(callback: () => void): void;
+  /**
+   * Called once when the socket closes. `info` is the server's close code and reason; a
+   * connection that cannot tell passes nothing (treated as a drop, code 1006).
+   */
+  onClose(callback: (info?: CloseInfo) => void): void;
 }
 
 export interface ConnectOptions {
@@ -66,7 +73,11 @@ export interface WebSocketClientOptions {
   connectFn?: ConnectFn;
   sleepFn?: SleepFn;
   random?: () => number;
-  /** Wall clock in epoch milliseconds. */
+  /**
+   * Wall clock in epoch milliseconds. When given, it is also the clock that spaces proactive token
+   * refreshes (`WS_TOKEN_REFRESH_MIN_INTERVAL_MS`); by default that one is the monotonic
+   * `performance.now()`.
+   */
   clock?: () => number;
 }
 
@@ -90,17 +101,20 @@ export const connectWs: ConnectFn = (url, options) =>
     });
     const messages: string[] = [];
     let onMessage: ((raw: string) => void) | null = null;
-    let onClose: (() => void) | null = null;
+    let onClose: ((info?: CloseInfo) => void) | null = null;
     let closed = false;
+    let closeInfo: CloseInfo | undefined;
 
     ws.on('message', (data) => {
       const text = rawToText(data);
       if (onMessage) onMessage(text);
       else messages.push(text);
     });
-    ws.on('close', () => {
+    ws.on('close', (code: number, reason: Buffer) => {
+      // `ws` reports 1006 itself when the socket dropped without a close frame.
+      closeInfo = makeCloseInfo(code, reason?.toString('utf8'));
       closed = true;
-      onClose?.();
+      onClose?.(closeInfo);
     });
 
     const connection: WsConnection = {
@@ -116,7 +130,7 @@ export const connectWs: ConnectFn = (url, options) =>
       },
       onClose: (callback) => {
         onClose = callback;
-        if (closed) callback();
+        if (closed) callback(closeInfo);
       },
     };
 
@@ -170,7 +184,8 @@ export function requireWss(url: string, name = 'streaming_url'): void {
 }
 
 function authError(status: number): AuthenticationError {
-  return new AuthenticationError(
+  const make = status === 403 ? ForbiddenError : AuthenticationError;
+  return new make(
     `WebSocket authentication failed after refreshing the token (${status})`,
     String(status),
     status,
@@ -193,6 +208,12 @@ function errorName(error: unknown): string {
 export class WebSocketClient {
   /** Called on every connection change; its errors never propagate. */
   onState: ((event: ConnectionEvent) => void | Promise<void>) | null = null;
+  /**
+   * Called once each time the server closes the socket or it drops (code 1006 when there was no
+   * close frame); not called when this client closes it (`disconnect()`, token refresh). Its
+   * errors never propagate. The reason text is informational, not a contract.
+   */
+  onClose: ((info: CloseInfo) => void) | null = null;
 
   private conn: WsConnection | null = null;
   private readonly handlers = new Map<string, MessageHandler[]>();
@@ -201,11 +222,14 @@ export class WebSocketClient {
   private abort = new AbortController();
   private token: string | null = null;
   private closing = false;
-  private readonly book = new SubscriptionBook();
+  private readonly book: SubscriptionBook;
   private rejection: Frame | null = null;
   private signalRejected: (() => void) | null = null;
   private lastErrorValue: Error | null = null;
   private reconnects = 0;
+  private lastCloseValue: CloseInfo | null = null;
+  /** Monotonic time of the last proactive token refresh; `null` until the first one after connect(). */
+  private lastProactiveRefreshAt: number | null = null;
 
   private readonly tokenProvider?: TokenProvider;
   private readonly expiryProvider?: () => number;
@@ -215,6 +239,8 @@ export class WebSocketClient {
   private readonly sleepFn: SleepFn;
   private readonly random: () => number;
   private readonly clock: () => number;
+  /** Spaces proactive refreshes: the injected `clock`, else `performance.now()` (monotonic). */
+  private readonly monotonic: () => number;
   private readonly log;
 
   constructor(
@@ -229,7 +255,9 @@ export class WebSocketClient {
     this.sleepFn = options.sleepFn ?? abortableSleep;
     this.random = options.random ?? Math.random;
     this.clock = options.clock ?? Date.now;
+    this.monotonic = options.clock ?? (() => performance.now());
     this.log = createLogger('ssi-sdk.websocket', config.logLevel);
+    this.book = new SubscriptionBook(config.logLevel);
   }
 
   /** Set a static token (used when no `tokenProvider` is given). */
@@ -240,6 +268,11 @@ export class WebSocketClient {
   /** The error that ended the supervisor (a connection that could not be recovered). */
   get lastError(): Error | null {
     return this.lastErrorValue;
+  }
+
+  /** The last close the server (or a drop) caused; `null` before the first one and after `connect()`. */
+  get lastCloseInfo(): CloseInfo | null {
+    return this.lastCloseValue;
   }
 
   /** How many times the socket was re-opened after the first connect. */
@@ -266,6 +299,8 @@ export class WebSocketClient {
     requireWss(this.config.streamingUrl);
     this.closing = false;
     this.lastErrorValue = null;
+    this.lastCloseValue = null;
+    this.lastProactiveRefreshAt = null; // the first proactive refresh after connect() is never held
     this.abort = new AbortController();
     const pending = new Pending();
     this.supervisorRunning = true;
@@ -314,7 +349,8 @@ export class WebSocketClient {
 
   /**
    * Send a message. A successful subscribe/unsubscribe is remembered so it is sent again after a
-   * reconnect. A request bigger than the server's frame limit is split.
+   * reconnect. A request bigger than WS_MAX_FRAME_BYTES (4000 bytes) is split over several frames.
+   * FastConnect.Stream (/ws/v3) does not enforce a frame size limit; the split is a precaution.
    */
   async send(data: Frame): Promise<void> {
     const conn = this.conn;
@@ -361,6 +397,12 @@ export class WebSocketClient {
     }
   }
 
+  private noteClosed(info: CloseInfo): void {
+    this.lastCloseValue = info;
+    logClose(this.log, 'WebSocket closed', info);
+    notifyClose(this.log, this.onClose, info);
+  }
+
   private fail(error: Error, pending: Pending | null): void {
     this.lastErrorValue = error;
     this.log.error(`WebSocket stopped: ${errorName(error)}`);
@@ -377,8 +419,17 @@ export class WebSocketClient {
     return this.tokenProvider(forceRefresh);
   }
 
-  private async open(forceRefresh: boolean): Promise<WsConnection | null> {
-    const token = await this.currentToken(forceRefresh);
+  /**
+   * `proactive`: this open follows a timer refresh (not a 401/403). Its time is recorded even when
+   * the token call fails, so two proactive refreshes are always `WS_TOKEN_REFRESH_MIN_INTERVAL_MS` apart.
+   */
+  private async open(forceRefresh: boolean, proactive = false): Promise<WsConnection | null> {
+    let token: string | null | undefined;
+    try {
+      token = await this.currentToken(forceRefresh);
+    } finally {
+      if (proactive) this.lastProactiveRefreshAt = this.monotonic();
+    }
     const headers: Record<string, string> = {
       [HEADER_CONTENT_TYPE]: CONTENT_TYPE_JSON,
       [HEADER_ACCEPT]: CONTENT_TYPE_JSON,
@@ -425,22 +476,37 @@ export class WebSocketClient {
       this.signalRejected = () => resolve('rejected');
     });
     let chain: Promise<void> = Promise.resolve();
+    let over = false; // a close that comes after this socket was given up is our own doing
     const closed = new Promise<'closed'>((resolve) => {
-      conn.onClose(() => {
-        void chain.then(() => resolve('closed'));
+      conn.onClose((info) => {
+        void chain.then(() => {
+          try {
+            if (!over && !this.closing) this.noteClosed(normalizeClose(info));
+          } catch {
+            // recording a close must never stall the supervisor
+          } finally {
+            resolve('closed');
+          }
+        });
       });
     });
     conn.onMessage((raw) => {
       chain = chain.then(() => this.onFrame(raw));
     });
 
+    // The refresh timer stops when this socket is given up and also as soon as disconnect() runs.
     const timerAbort = new AbortController();
+    const stopTimer = (): void => timerAbort.abort();
+    const stopSignal = this.abort.signal;
+    stopSignal.addEventListener('abort', stopTimer, { once: true });
+    if (stopSignal.aborted) timerAbort.abort();
     const racers: Promise<'closed' | 'rejected' | 'refresh'>[] = [closed, rejected];
-    const delay = this.expiryProvider
-      ? msUntilRefresh(this.expiryProvider(), this.clock(), WS_TOKEN_REFRESH_LEAD_MS)
-      : null;
-    if (delay !== null) {
-      racers.push(this.sleepFn(delay, timerAbort.signal).then(() => 'refresh' as const));
+    // The expiry is read once per socket: the socket keeps the token it was opened with.
+    if (this.expiryProvider) {
+      const expiresAt = this.expiryProvider();
+      if (refreshWait(expiresAt, this.clock(), WS_TOKEN_REFRESH_LEAD_MS) !== null) {
+        racers.push(this.refreshDue(expiresAt, timerAbort.signal));
+      }
     }
     try {
       const reason = await Promise.race(racers);
@@ -448,8 +514,38 @@ export class WebSocketClient {
       // A refusal frame is followed by a close; report the cause, not the symptom.
       return reason === 'closed' && this.rejection ? 'rejected' : reason;
     } finally {
+      over = true;
+      stopSignal.removeEventListener('abort', stopTimer);
       timerAbort.abort();
       this.signalRejected = null;
+    }
+  }
+
+  /**
+   * Resolves with 'refresh' when the socket must be re-opened with a fresh token. Each wait is at
+   * most `WS_TOKEN_REFRESH_MAX_WAIT_MS` (24 h); a wait that ends before the refresh is due only
+   * works the wait out again on the same socket (no reconnect, no new token). Once due, a refresh
+   * that comes less than `WS_TOKEN_REFRESH_MIN_INTERVAL_MS` (30 s) after the previous proactive one
+   * is held for the rest of that interval on the same socket (held, never skipped; the first one
+   * after connect() is not held). Never resolves when the expiry is unknown or once `signal`
+   * aborts, so an aborted timer cannot cause a refresh.
+   */
+  private async refreshDue(expiresAt: number, signal: AbortSignal): Promise<'refresh'> {
+    for (;;) {
+      const plan = refreshWait(expiresAt, this.clock(), WS_TOKEN_REFRESH_LEAD_MS);
+      if (plan === null || signal.aborted) return new Promise<never>(() => undefined);
+      await this.sleepFn(plan.waitMs, signal);
+      if (signal.aborted) return new Promise<never>(() => undefined);
+      if (plan.due) {
+        // Always a finite wait in [0, 30 s] (see refreshGapWait), never NaN, negative or too large.
+        const gap = refreshGapWait(this.lastProactiveRefreshAt, this.monotonic());
+        if (gap > 0) {
+          this.log.debug(`Proactive token refresh held ${(gap / 1000).toFixed(1)}s (minimum interval)`);
+          await this.sleepFn(gap, signal);
+          if (signal.aborted) return new Promise<never>(() => undefined);
+        }
+        return 'refresh';
+      }
     }
   }
 
@@ -457,11 +553,14 @@ export class WebSocketClient {
     let attempt = 0;
     let authRetried = false;
     let forceRefresh = false;
+    let proactive = false; // the next open follows a timer refresh
     try {
       while (!this.closing) {
         let conn: WsConnection | null;
         try {
-          conn = await this.open(forceRefresh);
+          const timerRefresh = proactive;
+          proactive = false;
+          conn = await this.open(forceRefresh, timerRefresh);
         } catch (error) {
           if (this.closing) return;
           if (error instanceof AuthenticationError) {
@@ -522,13 +621,15 @@ export class WebSocketClient {
         let wait: number;
         if (reason === 'refresh') {
           forceRefresh = true; // the old token is about to expire: get a new one
+          proactive = true;
           continue;
         }
         if (reason === 'rejected') {
-          const { kind, retryAfterMs } = classifyRejection(this.rejection ?? {});
+          const { kind, code, retryAfterMs } = classifyRejection(this.rejection ?? {});
           if (kind === RejectionKind.AUTH) {
             if (authRetried) {
-              this.fail(authError(401), null);
+              // Report the status the server sent: a {"code":403} frame is a 403, not a 401.
+              this.fail(authError(code === 403 ? 403 : 401), null);
               return;
             }
             authRetried = true;
@@ -569,6 +670,14 @@ export class WebSocketClient {
       this.log.warn(
         `Server refused a ${String(message.method ?? '?')} request on ${String(message.channel ?? '?')}: ${category}`,
       );
+    } else {
+      // An `ok` ack can still refuse part of the request: log only categories and counts.
+      const partial = ackPartialRejection(message);
+      if (partial !== null) {
+        this.log.warn(
+          `Server partly refused a ${String(message.method ?? '?')} request on ${String(message.channel ?? '?')}: ${partial}`,
+        );
+      }
     }
     for (const route of routesOf(message)) {
       for (const handler of [...(this.handlers.get(route) ?? [])]) {

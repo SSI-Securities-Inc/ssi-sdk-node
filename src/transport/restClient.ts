@@ -23,6 +23,7 @@ import {
 import {
   APIError,
   AuthenticationError,
+  ForbiddenError,
   DuplicateRequestError,
   RateLimitError,
   SmartOTPPendingError,
@@ -32,6 +33,7 @@ import {
 import { RateLimiter, retryAsync, isNetworkError } from '../utils/retry.js';
 import { redact } from '../utils/redact.js';
 import { createLogger } from '../utils/logger.js';
+import { RetryBudget, withGetRetry, type SleepFn } from './getRetry.js';
 
 type Body = unknown;
 
@@ -112,6 +114,8 @@ function errorFor(status: number, body: Body, rawData: unknown, headers: Record<
     if (typeof code === 'number' && SMART_OTP_TERMINAL_CODES.has(code)) {
       return new SmartOTPRejectedError(message, shownCode, status, responseBody, headers);
     }
+    // 403 is a ForbiddenError (still an AuthenticationError, so older catch blocks keep working).
+    if (status === 403) return new ForbiddenError(message, shownCode, status, responseBody, headers);
     return new AuthenticationError(message, shownCode, status, responseBody, headers);
   }
   if (status === HTTP_STATUS_CONFLICT) {
@@ -185,10 +189,30 @@ export interface RequestOptions {
   data?: unknown;
   headers?: Record<string, string>;
   /**
-   * Retry on timeout with backoff. Defaults to true for GET and false for every other verb:
-   * a timed-out POST/PUT/DELETE may already have been processed (an order, an OTP).
+   * Retry with backoff. Defaults to true for GET and false for every other verb: a failed
+   * POST/PUT/DELETE may already have been processed (an order, an OTP). A GET retries on
+   * 502/503/504, connection errors and timeouts, at most `Config.maxGetRetries` times; `false`
+   * turns every retry off for the call. An explicit `true` on another verb replays timeouts only.
    */
   retry?: boolean;
+  /**
+   * An `AbortSignal` to cancel this call. Aborting it rejects the call with an `SSIError`
+   * (code `ERR_CANCELED`) and stops a GET retry wait (502/503/504, connection error, timeout) at
+   * once, clearing its timer. A cancelled call is never retried. The wait after an HTTP 429 is not
+   * interrupted by it. Optional: without it the request is built exactly as before.
+   */
+  signal?: AbortSignal;
+}
+
+/**
+ * Test seams (never set in production): replace the retry wait and the jitter source.
+ *
+ * @internal Not part of the public API and not covered by semver: it may change or go away in any
+ * release. Applications must not pass it; it is documented nowhere else.
+ */
+export interface RestClientHooks {
+  sleep?: SleepFn;
+  jitter?: () => number;
 }
 
 export interface RateLimitSeen {
@@ -199,6 +223,8 @@ export interface RateLimitSeen {
 // ---------------------------------------------------------------------------
 // REST Client
 // ---------------------------------------------------------------------------
+const HEADER_ACCEPT_LANGUAGE = 'Accept-Language';
+
 export class RestClient {
   private readonly rateLimiter: RateLimiter;
   private readonly headers: Record<string, string>;
@@ -207,13 +233,23 @@ export class RestClient {
   /** Last X-RateLimit-Limit / -Remaining seen. */
   rateLimit: RateLimitSeen = {};
 
-  constructor(private readonly config: Config) {
+  /**
+   * @param config SDK configuration.
+   * @param hooks @internal Test seam only (fake retry wait / jitter), not part of the public API
+   * and not covered by semver. Leave it out: without it the behaviour is the production one.
+   */
+  constructor(
+    private readonly config: Config,
+    private readonly hooks: RestClientHooks = {},
+  ) {
     this.rateLimiter = new RateLimiter(config.rateLimitPerSecond);
     this.logger = createLogger('ssi_sdk.transport.rest', config.logLevel);
     this.headers = {
       [HEADER_CONTENT_TYPE]: CONTENT_TYPE_JSON,
       [HEADER_ACCEPT]: CONTENT_TYPE_JSON,
       [HEADER_USER_AGENT]: config.userAgent || DEFAULT_USER_AGENT,
+      // Opt-in (Config validated it as one language tag); absent by default. REST only.
+      ...(config.acceptLanguage ? { [HEADER_ACCEPT_LANGUAGE]: config.acceptLanguage } : {}),
     };
     this.axiosInstance = this.createInstance();
   }
@@ -298,6 +334,7 @@ export class RestClient {
       params: options.params,
       data: options.data,
       headers: reqHeaders,
+      ...(options.signal ? { signal: options.signal } : {}),
     });
     const headers = headerMap(response.headers);
     this.observeRateLimit(headers);
@@ -314,14 +351,37 @@ export class RestClient {
    */
   async request<T = unknown>(method: string, path: string, options: RequestOptions = {}): Promise<T> {
     const url = this.route(path);
-    const replayable = options.retry ?? method.toUpperCase() === 'GET';
+    // Decided on the real HTTP method, never on the caller's name for it: only GET is ever
+    // replayed after a 502/503/504 or a connection error.
+    const isGet = method.toUpperCase() === 'GET';
+    const replayable = options.retry ?? isGet;
     this.logger.debug(`${method} ${path}`);
+    // One budget per logical request: it also spans the 429 loop below (a 429 wait is not counted).
+    const budget =
+      isGet && replayable
+        ? new RetryBudget(
+            this.config.maxGetRetries,
+            this.config.maxRetries,
+            this.config.retryDelayMs,
+            this.hooks.jitter,
+          )
+        : undefined;
 
     for (let attempt = 0; ; attempt++) {
       await this.rateLimiter.acquire();
       try {
         const run = (): Promise<Body> => this.send(method, url, options);
         if (!replayable) return (await this.guardNetwork(run)) as T;
+        if (budget) {
+          return (await this.guardNetwork(() =>
+            withGetRetry(run, budget, {
+              signal: options.signal,
+              sleep: this.hooks.sleep,
+              acquire: () => this.rateLimiter.acquire(),
+              log: (message) => this.logger.warn(message),
+            }),
+          )) as T;
+        }
         return (await this.guardNetwork(() =>
           retryAsync(run, this.config.maxRetries, this.config.retryDelayMs),
         )) as T;

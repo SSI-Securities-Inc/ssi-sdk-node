@@ -101,6 +101,45 @@ export interface OHLCData {
   valueRaw?: string;
 }
 
+/**
+ * One OHLC Parquet file written by `downloadOhlcBy*` / `downloadOhlcDailyHistory`. It never holds
+ * the download link, a token or any server header.
+ *
+ * The file is returned as the server made it: it covers a whole week (1m) or month (15m), or the
+ * whole history (1d), so it can hold rows outside the range you asked for. The SDK does not read
+ * Parquet; filter the rows yourself using `periodStart` / `periodEnd` as a guide.
+ */
+export interface OhlcFile {
+  /** Absolute path of the file (canonical, inside `destDir`). */
+  path: string;
+  /** Upper-case symbol. */
+  symbol: string;
+  /** `1m`, `15m`, or `1d` for the daily history. */
+  timeframe: Timeframe;
+  /** First day the FILE covers as `YYYY-MM-DD` (1m: Monday of the week, 15m: day 01); null for 1d. */
+  periodStart: string | null;
+  /** Last day the FILE covers as `YYYY-MM-DD` (1m: Sunday, 15m: last day of the month); null for 1d. */
+  periodEnd: string | null;
+  /** Bytes written (or the size of the file already on disk when `alreadyExisted`). */
+  sizeBytes: number;
+  /** true when the file was already there and `overwrite` was false, so nothing was downloaded. */
+  alreadyExisted: boolean;
+}
+
+/** Options of the OHLC file download methods. Every field is optional. */
+export interface OhlcDownloadOptions {
+  /** Replace a file that already exists (default false: keep it and report `alreadyExisted`). */
+  overwrite?: boolean;
+  /** Cancel the whole call. Temporary files are removed. */
+  signal?: AbortSignal;
+  /** Largest file accepted, in bytes (integer > 0, default 2 GiB). */
+  maxFileBytes?: number;
+  /** Most `data/file` requests needed to cover the requested range (integer > 0, default 60); a larger range is rejected before any request. Requests for a fresh link on retry are not counted. */
+  maxRequests?: number;
+  /** Total time allowed per file in ms, retries included (integer > 0, default 30 minutes). */
+  fileTimeoutMs?: number;
+}
+
 export function ohlcFromList(data: Dict[]): OHLCData[] {
   return data.map((item) => ({
     symbol: text(item.symbol),

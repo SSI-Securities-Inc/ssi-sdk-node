@@ -98,10 +98,11 @@ never mutates the `Config` you passed. `new Config(options)` throws `Configurati
 | `proxy` | `string` | none | `http://user:pass@host:port` style URL, used by the REST client only (the WebSocket clients do not use it). |
 | `userAgent` | `string` | a fixed desktop-browser string | Sent as `User-Agent` on REST and the trading WebSocket, and inside order payloads. |
 | `acceptLanguage` | `string` | not sent | Opt-in `Accept-Language` on REST only (never on a WebSocket). One tag: ASCII letters, digits and `-`, at most 35 characters (`vi`, `en`, `en-US`). `''` = not set. Anything else (spaces, CR/LF, `,`, `;`, `=`, `_`, `*`, non-ASCII, non-string) throws `ValidationError` from the constructor; never trimmed or fixed silently. The server looks for `vi` and otherwise answers in English. |
+| `downloadHosts` | `string[]` | `[]` | Extra hosts an OHLC file download link may point to, each `host` or `host:port` (no scheme, path, userinfo or spaces; IPv6 in brackets), at most 16. Needed only when the download server is not the host of `apiUrl`. Empty: only the `apiUrl` host is accepted, and an IP literal never. Anything else throws `ValidationError` from the constructor (value not echoed). Config only, not a per-call option. |
 | `autoReconnect` | `boolean` | `true` | Re-open the **stream** socket after a drop. The trading WebSocket never reconnects by itself. |
 | `otpPollIntervalMs` | `number` | `5000` | Smart OTP approval poll interval. |
 | `otpPollMaxWaitMs` | `number` | `60000` | Total Smart OTP polling time (polls = this / interval). |
-| `logLevel` | `string` | `'INFO'` | `DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL`. |
+| `logLevel` | `string` | `'INFO'` | `DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL` (any letter case). `DEBUG` also prints one masked request line and one masked response line per REST call (section 2.3). DEBUG logs contain business data such as order contents and balances even though secrets are masked; do not enable DEBUG in production, and treat DEBUG logs as sensitive. |
 
 Derived getters: `config.tradingApiUrl` (string, may throw `ValidationError`), `config.tradingWsUrl` (string).
 
@@ -117,6 +118,80 @@ Derived getters: `config.tradingApiUrl` (string, may throw `ValidationError`), `
 | `pingIntervalMs` | `number \| null` | `30000` | Keep-alive ping; `null` or `0` disables. |
 | `userAgent` | `string` | `Config.userAgent` | |
 | `connectFn`, `clock`, `sleepFn` | functions | built-in | Test seams; leave them out in applications. |
+
+### 2.3 DEBUG log of REST requests and responses
+
+**Warning: DEBUG logs contain business data such as order contents and balances even though secrets are masked; do not enable DEBUG in production, and treat DEBUG logs as sensitive.**
+
+- **Turn on**: `logLevel: 'debug'` in `Config` (the value is compared in upper case, so `'DEBUG'` works too). At any other level
+  (the default is `INFO`) these lines are not built at all: nothing extra is printed and no masking work is done. REST only; the
+  WebSockets do not print them. Lines go through the SDK logger (stderr), for example `[DEBUG] ssi_sdk.transport.rest: --> GET ...`.
+- **Format**: one request line before the call and one response line after it, each on a single line (control characters become spaces):
+  ```
+  --> [tags]METHOD /path query="a=b&c=d" headers={...} body=... size=N [try=k]
+  <-- [tags]METHOD /path status=200 ms=N size=N headers={...} body=... [try=k]
+  <-- [tags]METHOD /path error=ClassName ms=N [try=k]
+  ```
+  `query=-` / `body=-` mean none. The path has no query (the query is its own field). Header names are sorted. `size` is the size in bytes of the original body, before masking
+  (not of the text shown). It is `0` when there is no body, and for a request body that fails closed (`[redacted: unable to log body]`); for a
+  response body that fails closed it is still the real size. When the request fails with no response, only the error class name is shown (no message, no URL). `try=k` appears from the
+  second HTTP request made for the same call (a GET retry, or a repeated download try).
+  Fake example (values are made up):
+  ```
+  --> GET /api/v3/data/masterdata query="symbol=VN30F1M&n=2" headers={"Accept":"application/json","Authorization":"Bearer [redacted]","Content-Type":"application/json","User-Agent":"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"} body=- size=0
+  <-- GET /api/v3/data/masterdata status=200 ms=41 size=57 headers={"connection":"keep-alive","content-length":"57","content-type":"application/json","date":"Tue, 06 Jan 2026 03:00:00 GMT","keep-alive":"[redacted]","x-request-id":"req-12345"} body={"code":200,"data":[{"symbol":"VN30F1M","price":1234.5}]}
+  --> POST /api/v3/trading/order query=- headers={"Accept":"application/json","Authorization":"Bearer [redacted]","Content-Type":"application/json","User-Agent":"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36","X-Custom":"[redacted]"} body={"account":"***789","code":"[redacted]","symbol":"VN30F1M","side":"B","price":1250.5,"qty":2} size=92
+  ```
+  A request or trace id from the server (`x-request-id`, `x-correlation-id`, `x-trace-id`, `traceparent`) is shown when it is a plain
+  id (letters, digits, `.`, `_`, `:`, `-`, up to 128 characters); otherwise it is `[redacted]`.
+- **OHLC file download** (several requests per call): every request gets its own pair of lines with tags `[seg i/N]` (listing request
+  `i` of `N`) and, once files are being downloaded, `[file k/M]` (file `k` of the `M` files of that listing), and `try=k` from the second try:
+  ```
+  --> [seg 2/5] GET /api/v3/data/file query="symbol=VN30F1M&timeFrame=1m&fromDate=2025/01/01&toDate=2025/01/31" headers={...} body=- size=0
+  <-- [seg 2/5] GET /api/v3/data/file status=200 ms=41 size=122 headers={...} body={"code":200,"files":[{"date":"2025-01-02","dataLink":"[redacted]"}]}
+  --> [seg 2/5][file 1/3] GET /api/v3/data/download
+  <-- [seg 2/5][file 1/3] GET /api/v3/data/download status=200 ms=830 size=1048576
+  ```
+  The listing step (`GET data/file`) is shown in full but masked; `dataLink` is always `[redacted]`. The download step shows metadata only:
+  method, fixed path, `status` or `error=`, `ms`, bytes received; never the query, headers, body, link or file name. A request for a
+  fresh link of one file carries that file's `[seg][file]` tags and `try=`.
+- **What is masked** (the marker is always `[redacted]`):
+  - Headers: only an allowlist shows its value (`content-type`, `content-length`, `accept`, `accept-language`, `user-agent`,
+    `retry-after`, `date`, `connection`, `transfer-encoding`, `content-encoding`, `cache-control`, `x-ratelimit-limit`,
+    `x-ratelimit-remaining`; each cut at 256 characters and masked as text). Any other header shows its name only. `Authorization` is
+    `Bearer [redacted]` (or `[redacted]` for another scheme).
+  - Whole value hidden, by key name (header, query, JSON key, `name=value` in text; case-insensitive, punctuation ignored, and a key
+    that merely CONTAINS one of these words counts): password, secret, token, key (so `apiKey`, `privateKey`), signature, otp, pin,
+    session, authorization, cookie, `dataLink`, `transactionId`, customer identity (`idNumber`, `identity`, `idCard`, `passport`,
+    `cccd`, `cmnd`), `clientId`, `deviceId`, `username`, `accountName`. This can hide a harmless key such as `mapping` (it contains `pin`).
+  - Account numbers (`account`, `accountNo`, `accountNumber`, `accountId`, `acctNo`, their plural forms, any key containing
+    `custody`, and the segment after `/account/` in a path): only the last 3 characters stay, as `***789`; 3 characters or fewer are
+    fully hidden. An account number seen in the request is also removed from the response text.
+  - Bodies of `/api/v3/auth/` calls (login, refresh, OTP), request and response: `[redacted: auth body]`.
+  - `code` is hidden only in the request body of a `/api/v3/trading/` call (it is the OTP there); in a response `code` is a status code and is shown.
+  - Free text: `Bearer <value>` and `Basic <value>`, `Authorization: <scheme> <credentials>`, `name=value` and `"name":"value"` for a
+    sensitive name, the query and userinfo of a URL, JWT-shaped strings, and the client's own access token, `apiSecret`, `apiKey` and
+    `privateKey` wherever they appear (also URL-encoded). Escapes (`%XX`, `+`, `\uXXXX`) are decoded up to 3 layers before checking.
+  - Business data is NOT masked: prices, quantities, symbols, order ids, balances, order contents.
+- **Fail closed**: if masking a field fails, or takes more than 250 ms for a line, or JSON is nested deeper than 64 levels, that field is
+  shown as `[redacted: unable to log body]` (or `... headers]` / `... query]`; a path as `[redacted]`), never as raw text. A body that is
+  meant to be JSON (JSON content type, or text starting with `{` or `[`) but does not parse is also hidden when its letters and digits
+  (also after decoding) contain any word of the hidden-key list, when it is a `/api/v3/trading/` request and contains `code`, or when it mentions an
+  account (`account`, `custody`) and no number could be masked. Other broken JSON is shown masked as text. So a `text/plain` body such as
+  `[INFO] token=abc` is hidden whole, while `INFO token=abc ok` is shown as `INFO token=[redacted] ok`. An error inside the logging code never reaches your call.
+- **Size**: each of `query`, `headers` and `body` is cut to 4096 bytes AFTER masking, followed by `[truncated N bytes]` (N = bytes left
+  out). A body above 4 MiB is not scanned: `[body skipped: N bytes]`. A binary body is `[binary N bytes]`, a stream `[stream]`.
+- **Known limits** (the masking is a safety net, not a guarantee):
+  - JSON nested inside strings through many escape layers (from about 6 layers) can show a value in the query or the path.
+  - A key written with a double escape (for example `\\u0074oken`) is not recognised as `token` in a body.
+  - Broken JSON syntax in the query, path or a header (for example `{"token";"V"}`) can show the value; in a body it is hidden.
+  - `Bearer` or `Basic` followed by a word is masked even in plain prose: `the Bearer of good news` is shown as
+    `the Bearer [redacted] good news`, and `Basic usage of the SDK` as `Basic [redacted] of the SDK` (too much masked, never too little).
+  - A `text/plain` body that starts with `[` or `{` and holds a sensitive word is hidden whole (see Fail closed).
+  - `Token <v>`, `ApiKey <v>` and `Digest <v>` standing alone in free text (a space, no `:` or `=`) are not masked: `Token V` is shown as
+    `Token V`. Only `Bearer` / `Basic`, `Authorization: <scheme> ...` and the `name=value` / `name: value` forms of a sensitive name are recognised.
+  - A URL echoed inside text keeps its scheme, host and path; only its query and userinfo are removed (`https://api.example.test/v3/x/y?token=V`
+    is shown as `https://api.example.test/v3/x/y?[redacted]`).
 
 ---
 
@@ -217,7 +292,40 @@ optional ` HH:MM:SS`):
 | `getOhlc1WeekHistorical`, `getOhlc1MonthHistorical` | `Promise<OHLCData[]>` (always rejects) | `@deprecated`: always throw `ValidationError` (server error 400210). Fetch 1-day bars and aggregate. |
 | `iterOhlc(symbol, timeframe, from?, to?, size?)` | `AsyncGenerator<OHLCData>` | All pages; stops at the first empty or short page; newest first. `from` / `to` default to the start / end of today. `timeframe`: `Timeframe` or `'1m' \| '3m' \| '5m' \| '15m' \| '1h' \| '1d'`. |
 | `getOhlcAll(symbol, timeframe, from?, to?, size?, ascending = false)` | `Promise<OHLCData[]>` | All pages in one array. |
-| `downloadOhlc1Minute(symbol)`, `downloadOhlc1Day(symbol)` | `Promise<Record<string, unknown>>` (always rejects) | Not implemented; always throw. |
+| `downloadOhlcByDate(symbol, timeframe, date, destDir, options?)` | `Promise<OhlcFile[]>` | Save the Parquet file(s) covering one day. Node only. |
+| `downloadOhlcByRange(symbol, timeframe, fromDate, toDate, destDir, options?)` | `Promise<OhlcFile[]>` | Same, for a date range. |
+| `downloadOhlcByYear(symbol, timeframe, year, destDir, options?)` | `Promise<OhlcFile[]>` | Same, for a calendar year. |
+| `downloadOhlcDailyHistory(symbol, destDir, options?)` | `Promise<OhlcFile[]>` | Save the single 1d file with the whole history. |
+
+OHLC file download (Node only; uses `node:fs`; the SDK does not read Parquet). `timeframe` is `1m` or `15m` (a `Timeframe` member or the
+string); `1d` only through `downloadOhlcDailyHistory`. Dates are real `YYYY/MM/DD`; `date` / `toDate` after today (Vietnam time) and a
+future `year` are refused (`ValidationError`); the current year stops at today. `destDir` must be a non-empty string; an empty or whitespace-only value is refused (`ValidationError`). It is created if missing.
+
+- `options` (`OhlcDownloadOptions`, all optional, unknown key = `ValidationError`): `overwrite` (default `false`), `signal`
+  (`AbortSignal`), `maxFileBytes` (integer >= 1, default 2 GiB), `maxRequests` (integer >= 1, default 60), `fileTimeoutMs`
+  (integer >= 1, default 30 min, total time per file including retries).
+- `OhlcFile`: `{ path, symbol, timeframe, periodStart, periodEnd, sizeBytes, alreadyExisted }`. `periodStart` / `periodEnd` are
+  `YYYY-MM-DD` strings (first and last day the file covers) or `null` for 1d. No link or token inside.
+- The SDK asks for the link and downloads. Files are returned whole: a week (1m), a month (15m) or the whole history (1d), so rows
+  outside your range may be inside: filter them yourself. No data gives `[]`. Oldest file first.
+- An existing file is kept by default (`alreadyExisted: true`), even for the current period, so its data can be old: use
+  `overwrite: true` to refresh. Files go one by one; the first error stops the call with no partial result, finished files stay,
+  and calling again with `overwrite: false` continues. A `.part` temp file may remain if the process is killed. Files are written with mode `0o600` (Unix only).
+- Links carry a token: never log or store one. The SDK never does, never follows a redirect, and sends the access token only to the
+  `apiUrl` host or a `Config.downloadHosts` entry (an IP literal only when listed).
+- Errors: `ValidationError` for input, options and the destination; `APIError` / `SSIError` for server, network, size, redirect, TLS
+  (not retried), deadline (`fileTimeoutMs` used up: final) and `ERR_CANCELED` for `signal`. Writing the local file can fail with `SSIError`
+  code `FILE_WRITE_FAILED` (write, disk full or move into place) and `DEST_OUTSIDE` (the target path would leave `destDir`); these are
+  not `ValidationError`. HTTP 401 at the download step (no access token, or the token refused) is `AuthenticationError` and is not
+  retried. Server `403214` (one retry with a fresh link),
+  `429212` (waits, same link, 3 tries in all), `503207` (fresh link, 3 tries in all), `404214` (no retry).
+- What an error from the download feature may show: the server's text is cleaned before it goes into an error, in both steps (listing
+  `GET data/file` and file download). The message, `responseBody` and `cause` carry no `Bearer <value>`, no `token=<value>` and no link
+  that the server echoed back (a link becomes `[url]`, the current access token and the download token become `[redacted]`); the listing
+  step drops `cause`. The download step keeps no body and only a `retry-after` header (whole seconds, else dropped). Exception: the
+  `error.headers` of a listing-step (`GET data/file`) error still hold the server's response headers as received, and only the
+  same patterns inside the values are cleaned (a value with a `Bearer ` or `token=` prefix is masked; a bare value in a header, such as a
+  `set-cookie` or an echoed token with no prefix, is not). Do not log or forward `error.headers` of that step.
 
 Indexes, securities, master data, corporate actions:
 
@@ -755,7 +863,8 @@ ending in `(code N, reason "...")`.
    the exact server value. Integers above 2^53 lose precision (for example a 64-bit `notifyId`).
 6. **Authorise in your own application.** The SDK acts with whatever credentials it holds: never take `accountNo`, price or
    quantity from an untrusted client without checking that the caller owns the account and is allowed the amount.
-7. **Cancel and time-box calls.** High-level service methods do not take an `AbortSignal`. For a cancellable read use
+7. **Cancel and time-box calls.** High-level service methods do not take an `AbortSignal`, except the four `downloadOhlc*`
+   methods, which accept `options.signal`. For a cancellable read use
    `auth.restClient.request('GET', path, { signal })` (advanced) or race the call against your own timeout and treat the
    result as unknown. Remember a GET may take up to 4 calls plus 15 s of retry waits (`maxGetRetries: 0` to turn this off),
    and never abandon-and-resend an order.
@@ -813,6 +922,19 @@ for await (const bar of data.marketData.iterOhlc('SSI', '1m')) {
   // today's 1-minute bars, newest first
 }
 const master = await data.marketData.getMasterData(); // ceiling / floor / reference prices
+```
+
+OHLC Parquet files (Node only; the SDK saves the files but does not read them):
+
+```typescript
+import { Timeframe, type OhlcFile } from '@ssi.developer/ssi-sdk';
+
+const dir = './ohlc';
+const week: OhlcFile[] = await data.marketData.downloadOhlcByDate('SSI', Timeframe.MINUTE_1, '2026/11/10', dir);
+const range = await data.marketData.downloadOhlcByRange('SSI', '15m', '2026/10/01', '2026/11/30', dir, { overwrite: true });
+const year = await data.marketData.downloadOhlcByYear('SSI', Timeframe.MINUTE_15, 2025, dir, { maxRequests: 20 });
+const daily = await data.marketData.downloadOhlcDailyHistory('SSI', dir, { signal: AbortSignal.timeout(10 * 60_000) });
+for (const f of week) console.log(f.path, f.periodStart, f.periodEnd, f.sizeBytes, f.alreadyExisted);
 ```
 
 ### 9.3 OTP login, Smart OTP and token handling
@@ -961,6 +1083,8 @@ await ws.close();
   apart; reconnect delay no longer `NaN` / `Infinity` with `retryDelayMs: 0`.
 - `FCOInfo.clientId` / `FCOOrderUpdateMessage.username` print `[redacted]` in `console.log`.
 - `OrderStatusMessage.notifyId` / `OrderMatchMessage.notifyId` are `"0"` when the server sends 0 (were `""`).
+- **OHLC download errors are cleaned**: the message, `responseBody` and `cause` of an error from the listing step or the file download no
+  longer contain a `Bearer <value>`, a `token=<value>` or a link echoed by the server (section 4.2). `error.headers` of a listing-step error still holds the server's headers.
 
 ### 10.2 Additions in 3.4.2
 
@@ -969,7 +1093,11 @@ await ws.close();
 `placeBatchOrders` / `cancelBatchOrders`, `fcoOrderBook` paging, `PositionQueryOptions` / `OrderBookQueryOptions` on the
 portfolio calls, `PortfolioMessage.notifyId` / `connectionId` / `floatingPL` / `tradingPL`, `FCOCancelResponse.username`,
 `TradingWSResponse.serverProcessingTime`, `TradingEvent` / `tradingEventFromFrame`, `StreamingType.FCO_ORDER`, six new
-`ServerErrorCode` names, `EquityAccountBalance.has*` flags, 41 `...Raw` text fields on market data models.
+`ServerErrorCode` names, `EquityAccountBalance.has*` flags, 41 `...Raw` text fields on market data models, `downloadOhlcByDate` / `downloadOhlcByRange` /
+`downloadOhlcByYear` / `downloadOhlcDailyHistory` with `OhlcFile` / `OhlcDownloadOptions` and `Config.downloadHosts`.
+
+Removed in 3.4.2: `downloadOhlc1Minute` / `downloadOhlc1Day` (they always threw; no alias, so a call now fails because the
+method does not exist).
 
 Deprecated in 3.4.2: `PortfolioMessage.floatingPl` / `tradingPl` (use `floatingPL` / `tradingPL`), `SecuritiesInfo.index`,
 `SecuritiesSummary.ceiling` / `floor` / `refPrice` (always `undefined`).
@@ -981,7 +1109,7 @@ Deprecated in 3.4.2: `PortfolioMessage.floatingPl` / `tradingPl` (use `floatingP
 - An unknown `signatureEncoding` is not rejected at construction; it fails at the first signed command.
 - Response money is `number`; exact values only through `...Raw` (market data). OHLC `volume` is cut to an integer.
 - Integers above 2^53 (for example a 64-bit `notifyId`) lose precision because frames go through `JSON.parse`.
-- High-level methods take no `AbortSignal`; the wait after an HTTP 429 is not interrupted by `signal`.
+- High-level methods take no `AbortSignal`, except the four `downloadOhlc*` methods, which accept `options.signal`; for the other methods the wait after an HTTP 429 is not interrupted by `signal`.
 - `getTodayOrders` / `getHistoricalOrders` fetch one page of up to 1000 orders. REST FCO lists return one page and
   `pagesCount` can miss the last partial page.
 - REST batch `results[].success` uses `Boolean(...)` (`"false"` reads `true`); the trading WebSocket typed batch is strict.
@@ -992,7 +1120,9 @@ Deprecated in 3.4.2: `PortfolioMessage.floatingPl` / `tradingPl` (use `floatingP
 - Four pairs of `ServerErrorCode` names share a value (400104, 401105, 401114, 401013); the meaning of 401106-401108 and
   500100 / 500101 differs between APIs.
 - `FCOInfo.clientId` / `username` hiding is cosmetic (section 5.6).
-- `getOhlc1WeekHistorical` / `getOhlc1MonthHistorical` always throw; `downloadOhlc1Minute` / `downloadOhlc1Day` are not implemented.
+- `getOhlc1WeekHistorical` / `getOhlc1MonthHistorical` always throw.
+- OHLC file download: not verified against a live server; Node only; the files can hold rows outside the requested range; the
+  Parquet schema (column names) is not documented here: take it from the data provider.
 - `OrderStatusMessage.errorCode` is always `""`: read `rejectReason` / `errorMessage`.
 - Statements about the server come from the FastConnect source code of version 3.4.2 and were not confirmed against the
   deployed environment.

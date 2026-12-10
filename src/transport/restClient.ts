@@ -1,3 +1,4 @@
+import type { Readable } from 'node:stream';
 import axios, { AxiosInstance, AxiosRequestConfig, AxiosResponse } from 'axios';
 import { Config } from '../config.js';
 import {
@@ -30,12 +31,16 @@ import {
   SmartOTPRejectedError,
   SSIError,
 } from '../exceptions.js';
-import { RateLimiter, retryAsync, isNetworkError } from '../utils/retry.js';
+import { RateLimiter, retryAsync, isNetworkError, abortableSleep } from '../utils/retry.js';
 import { redact } from '../utils/redact.js';
 import { createLogger } from '../utils/logger.js';
+import { DownloadCallLog, HttpCallLog, isDebugLevel, type HttpLogContext } from '../utils/httpLog.js';
 import { RetryBudget, withGetRetry, type SleepFn } from './getRetry.js';
 
 type Body = unknown;
+
+/** Cleans server text (a string, or any JSON value) before it goes into an exception. Must not throw. */
+type Sanitizer = (value: unknown) => unknown;
 
 function intOrUndefined(value: unknown): number | undefined {
   if (value === null || value === undefined) return undefined;
@@ -91,9 +96,19 @@ function header(headers: Record<string, string>, name: string): string | undefin
  * Build the exception for a non-2xx response (or a 2xx whose body carries an error code).
  * The message carries only the server's code and msg, never the raw body or URL.
  */
-function errorFor(status: number, body: Body, rawData: unknown, headers: Record<string, string>): SSIError {
+function errorFor(
+  status: number,
+  rawBody: Body,
+  rawData: unknown,
+  headers: Record<string, string>,
+  sanitize?: Sanitizer,
+): SSIError {
+  // Cleaned before anything is built from it: the exception constructor masks bodies on its own, and that
+  // mask must never be the only thing between a server-echoed secret and the caller.
+  const body = sanitize ? sanitize(rawBody) : rawBody;
+  const rawText = bodyText(rawData);
   const code = serverCode(body);
-  const detail = serverMessage(body, bodyText(rawData));
+  const detail = serverMessage(body, sanitize ? String(sanitize(rawText)) : rawText);
   let message = `API error ${status}${code !== undefined ? ` [${code}]` : ''}`;
   if (detail) message = `${message}: ${detail}`;
   const responseBody =
@@ -132,18 +147,24 @@ function errorFor(status: number, body: Body, rawData: unknown, headers: Record<
  *
  * Returns the parsed body. An empty result is `{code: 204, ...}` (see `isNoContent`).
  */
-export function handleResponse(status: number, data: unknown, rawHeaders: Record<string, string>): Body {
+export function handleResponse(
+  status: number,
+  data: unknown,
+  rawHeaders: Record<string, string>,
+  sanitize?: Sanitizer,
+): Body {
   const parsed = typeof data === 'string' ? tryParseJson(data) : data;
-  if (status >= 400) throw errorFor(status, parsed, data, rawHeaders);
+  if (status >= 400) throw errorFor(status, parsed, data, rawHeaders, sanitize);
   if (status === 204) return {};
 
   const body = parsed === '' ? undefined : parsed;
   if (status === SMART_OTP_PENDING_STATUS && serverCode(body) === SMART_OTP_PENDING_CODE) {
+    const shown = sanitize ? sanitize(body) : body;
     throw new SmartOTPPendingError(
-      `Smart OTP approval pending [${SMART_OTP_PENDING_CODE}]: ${serverMessage(body, '')}`,
+      `Smart OTP approval pending [${SMART_OTP_PENDING_CODE}]: ${serverMessage(shown, '')}`,
       SMART_OTP_PENDING_CODE,
       status,
-      redact(body),
+      redact(shown),
       rawHeaders,
     );
   }
@@ -161,7 +182,7 @@ export function handleResponse(status: number, data: unknown, rawHeaders: Record
     if ('msg' in record || 'message' in record) {
       const code = intOrUndefined(record.code);
       if (code !== undefined && code !== 200 && code !== 204) {
-        throw errorFor(status, body, data, rawHeaders);
+        throw errorFor(status, body, data, rawHeaders, sanitize);
       }
     }
   }
@@ -202,6 +223,18 @@ export interface RequestOptions {
    * interrupted by it. Optional: without it the request is built exactly as before.
    */
   signal?: AbortSignal;
+  /**
+   * Cleans the server's text before it goes into an error (message, code, body).
+   *
+   * @internal Used by the OHLC file download; not part of the public API.
+   */
+  sanitizeError?: Sanitizer;
+  /**
+   * Where this call sits in an OHLC download (tags and try number of the DEBUG lines).
+   *
+   * @internal Used by the OHLC file download; not part of the public API.
+   */
+  log?: HttpLogContext;
 }
 
 /**
@@ -225,11 +258,19 @@ export interface RateLimitSeen {
 // ---------------------------------------------------------------------------
 const HEADER_ACCEPT_LANGUAGE = 'Accept-Language';
 
+/** Per logical call: the path to show and how many HTTP requests it has sent so far (for the DEBUG lines). */
+interface SendTrack {
+  path: string;
+  sends: number;
+}
+
 export class RestClient {
   private readonly rateLimiter: RateLimiter;
   private readonly headers: Record<string, string>;
   private readonly axiosInstance: AxiosInstance;
   private readonly logger;
+  /** True when the log level is DEBUG: only then are the request and response lines built. */
+  private readonly debugLog: boolean;
   /** Last X-RateLimit-Limit / -Remaining seen. */
   rateLimit: RateLimitSeen = {};
 
@@ -244,6 +285,7 @@ export class RestClient {
   ) {
     this.rateLimiter = new RateLimiter(config.rateLimitPerSecond);
     this.logger = createLogger('ssi_sdk.transport.rest', config.logLevel);
+    this.debugLog = isDebugLevel(config.logLevel);
     this.headers = {
       [HEADER_CONTENT_TYPE]: CONTENT_TYPE_JSON,
       [HEADER_ACCEPT]: CONTENT_TYPE_JSON,
@@ -326,19 +368,51 @@ export class RestClient {
     this.rateLimit = seen;
   }
 
-  private async send(method: string, url: string, options: RequestOptions): Promise<Body> {
+  /** The values the DEBUG lines must never show, whatever the text around them looks like. */
+  private logSecrets(): string[] {
+    const auth = this.headers[HEADER_AUTHORIZATION];
+    const token = auth !== undefined && auth.startsWith(AUTH_SCHEME_BEARER) ? auth.slice(AUTH_SCHEME_BEARER.length) : '';
+    return [token, this.config.apiSecret, this.config.apiKey, this.config.privateKey].filter((s) => s.length >= 8);
+  }
+
+  private async send(method: string, url: string, options: RequestOptions, track: SendTrack): Promise<Body> {
     const reqHeaders: Record<string, string> = { ...this.headers, ...options.headers };
-    const response = await this.axiosInstance.request({
-      method,
-      url,
-      params: options.params,
-      data: options.data,
-      headers: reqHeaders,
-      ...(options.signal ? { signal: options.signal } : {}),
-    });
+    let call: HttpCallLog | undefined;
+    if (this.debugLog) {
+      track.sends += 1;
+      call = new HttpCallLog(
+        {
+          method,
+          path: track.path,
+          params: options.params,
+          data: options.data,
+          headers: reqHeaders,
+          secrets: this.logSecrets(),
+          context: options.log,
+          tryNo: (options.log?.tryNo ?? 1) + track.sends - 1,
+        },
+        (line) => this.logger.debug(line),
+      );
+      call.request();
+    }
+    let response: AxiosResponse;
+    try {
+      response = await this.axiosInstance.request({
+        method,
+        url,
+        params: options.params,
+        data: options.data,
+        headers: reqHeaders,
+        ...(options.signal ? { signal: options.signal } : {}),
+      });
+    } catch (err) {
+      call?.failure(err);
+      throw err;
+    }
     const headers = headerMap(response.headers);
+    call?.response(response.status, headers, response.data);
     this.observeRateLimit(headers);
-    return handleResponse(response.status, response.data, headers);
+    return handleResponse(response.status, response.data, headers, options.sanitizeError);
   }
 
   /**
@@ -355,7 +429,7 @@ export class RestClient {
     // replayed after a 502/503/504 or a connection error.
     const isGet = method.toUpperCase() === 'GET';
     const replayable = options.retry ?? isGet;
-    this.logger.debug(`${method} ${path}`);
+    const track: SendTrack = { path, sends: 0 };
     // One budget per logical request: it also spans the 429 loop below (a 429 wait is not counted).
     const budget =
       isGet && replayable
@@ -370,7 +444,7 @@ export class RestClient {
     for (let attempt = 0; ; attempt++) {
       await this.rateLimiter.acquire();
       try {
-        const run = (): Promise<Body> => this.send(method, url, options);
+        const run = (): Promise<Body> => this.send(method, url, options, track);
         if (!replayable) return (await this.guardNetwork(run)) as T;
         if (budget) {
           return (await this.guardNetwork(() =>
@@ -407,6 +481,103 @@ export class RestClient {
       }
       throw err;
     }
+  }
+
+  /**
+   * Wait `ms` before a retry (honours the test `sleep` hook). Resolves early if `signal` aborts.
+   *
+   * @internal Used by the OHLC file download; not part of the public API.
+   */
+  waitBeforeRetry(ms: number, signal?: AbortSignal): Promise<void> {
+    return this.hooks.sleep ? this.hooks.sleep(ms, signal) : abortableSleep(ms, signal);
+  }
+
+  /**
+   * Replace the current access token (as is or URL-encoded) in `text` with `[redacted]`. A token
+   * shorter than 8 characters is left alone so that a short word cannot be mangled.
+   *
+   * @internal Used by the OHLC file download to clean server text; not part of the public API.
+   */
+  maskAccessToken(text: string): string {
+    const auth = this.headers[HEADER_AUTHORIZATION];
+    const token = auth !== undefined && auth.startsWith(AUTH_SCHEME_BEARER) ? auth.slice(AUTH_SCHEME_BEARER.length) : '';
+    if (token.length < 8) return text;
+    let out = text.split(token).join('[redacted]');
+    const encoded = encodeURIComponent(token);
+    if (encoded !== token) out = out.split(encoded).join('[redacted]');
+    return out;
+  }
+
+  /**
+   * Open one file download (`GET <dataLink>`) and hand back the status, a few safe headers and the
+   * body as a stream. The body is NOT read here.
+   *
+   * Security: sends only `Authorization: Bearer` (the current access token), never follows a
+   * redirect (a 3xx is returned as is, with no `Location`), and turns every transport failure into
+   * an `SSIError` with a fixed message and NO cause (axios/undici errors carry the URL with its
+   * one-time token and the request headers). The caller must already have checked that `url` is an
+   * allowed download link; this method only refuses an obviously wrong shape.
+   *
+   * @internal Used by the OHLC file download; not part of the public API.
+   */
+  async openDownload(
+    url: URL,
+    options: { signal?: AbortSignal; log?: HttpLogContext } = {},
+  ): Promise<{
+    status: number;
+    headers: Record<string, string>;
+    stream: Readable;
+    /** Writes the DEBUG response line (once): call with the bytes received when the body is done. */
+    logResponse?: (size: number) => void;
+  }> {
+    if (
+      (url.protocol !== 'https:' && url.protocol !== 'http:') ||
+      url.username !== '' ||
+      url.password !== '' ||
+      url.hash !== ''
+    ) {
+      throw new SSIError('Download request refused', { code: 'DOWNLOAD_LINK_REJECTED' });
+    }
+    const auth = this.headers[HEADER_AUTHORIZATION];
+    if (!auth) throw new AuthenticationError('Not authenticated: no access token to download with');
+    await this.rateLimiter.acquire();
+    const call = this.debugLog ? new DownloadCallLog(options.log, (line) => this.logger.debug(line)) : undefined;
+    call?.request();
+    let response: AxiosResponse;
+    try {
+      response = await this.axiosInstance.request({
+        method: 'GET',
+        url: url.href,
+        responseType: 'stream',
+        maxRedirects: 0,
+        // The body is a Parquet file: no JSON transform, and the status is judged by the caller.
+        transformResponse: [(raw: unknown) => raw],
+        validateStatus: () => true,
+        headers: {
+          [HEADER_AUTHORIZATION]: auth,
+          [HEADER_ACCEPT]: 'application/octet-stream',
+          [HEADER_USER_AGENT]: this.config.userAgent || DEFAULT_USER_AGENT,
+        },
+        ...(options.signal ? { signal: options.signal } : {}),
+      });
+    } catch (err) {
+      call?.failure(err);
+      if (options.signal?.aborted || axios.isCancel(err)) {
+        throw new SSIError('Download cancelled', { code: 'ERR_CANCELED' });
+      }
+      const raw = (err as NodeJS.ErrnoException | undefined)?.code;
+      const code = typeof raw === 'string' && /^[A-Z0-9_]{1,40}$/.test(raw) ? raw : 'NETWORK_ERROR';
+      throw new SSIError(`Download request failed: ${code}`, { code });
+    }
+    const headers = headerMap(response.headers);
+    this.observeRateLimit(headers);
+    const stream = response.data as Readable | undefined;
+    if (!stream || typeof (stream as Readable).on !== 'function') {
+      call?.response(response.status, 0);
+      throw new SSIError('Download request failed: no body stream', { code: 'NETWORK_ERROR' });
+    }
+    const status = response.status;
+    return { status, headers, stream, ...(call ? { logResponse: (size: number) => call.response(status, size) } : {}) };
   }
 
   get<T = unknown>(path: string, params?: Record<string, unknown>): Promise<T> {

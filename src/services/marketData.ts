@@ -15,6 +15,8 @@ import {
 } from '../constants.js';
 import {
   OHLCData,
+  OhlcFile,
+  OhlcDownloadOptions,
   MarketIndexes,
   MarketIndexSummary,
   SecuritiesInfo,
@@ -51,6 +53,12 @@ import {
   requireSymbol,
 } from '../utils/validator.js';
 import { fromBeginningOfDay, fromEndOfDay, todayDateStr } from '../utils/datetime.js';
+import {
+  downloadOhlcByDate,
+  downloadOhlcByRange,
+  downloadOhlcByYear,
+  downloadOhlcDailyHistory,
+} from './ohlcDownload.js';
 
 /** Boards the REST data endpoints serve; DERIVATIVES exists only on the stream/master data. */
 const REST_BOARDS: readonly Board[] = [Board.HOSE, Board.HNX, Board.UPCOM];
@@ -351,20 +359,70 @@ export class MarketDataService {
     throw new ValidationError(WEEK_MONTH_REJECTED('1M'));
   }
 
+  // ---------------------------------------------------------------------------
+  // OHLC file download (Parquet files; Node only)
+  // ---------------------------------------------------------------------------
+
   /**
-   * Not implemented. The server has `GET data/file` and `GET data/download`, but this SDK does not
-   * support them yet; this method stays unimplemented and always throws.
+   * Download the OHLC file(s) that cover one day to `destDir` (same as `downloadOhlcByRange` with
+   * `date` as both ends). The SDK asks the server for the link and downloads; it does not read
+   * Parquet. Files are whole weeks (1m) or months (15m), so they can hold rows outside `date`.
+   *
+   * @param symbol - Ticker, 1-12 ASCII letters/digits (sent in upper case).
+   * @param timeframe - `1m` or `15m` (use `downloadOhlcDailyHistory` for 1d).
+   * @param date - `YYYY/MM/DD`, not later than today (Vietnam time).
+   * @param destDir - Directory to write into (created if missing).
+   * @param options - `overwrite` (default false: keep a file that is already there), `signal`, and limits.
+   * @returns The files, oldest first; `[]` when the server has no data. No link or token inside.
+   * @throws ValidationError for bad input (before any request); APIError / AuthenticationError /
+   *   ForbiddenError / RateLimitError for server and transfer failures (a file that finished stays).
    */
-  async downloadOhlc1Minute(_symbol: string): Promise<Dict> {
-    throw new Error('OHLC download is not implemented yet');
+  downloadOhlcByDate(
+    symbol: string,
+    timeframe: Timeframe | string,
+    date: string,
+    destDir: string,
+    options?: OhlcDownloadOptions,
+  ): Promise<OhlcFile[]> {
+    return downloadOhlcByDate(this.restClient, symbol, timeframe, date, destDir, options);
   }
 
   /**
-   * Not implemented. The server has `GET data/file` and `GET data/download`, but this SDK does not
-   * support them yet; this method stays unimplemented and always throws.
+   * Download the OHLC files that cover `[fromDate, toDate]` to `destDir`. 1m ranges are split into
+   * pieces of at most two calendar months (the server's limit); a border week is downloaded once.
+   * `toDate` may not be later than today (Vietnam time). See `downloadOhlcByDate` for the rest.
    */
-  async downloadOhlc1Day(_symbol: string): Promise<Dict> {
-    throw new Error('OHLC download is not implemented yet');
+  downloadOhlcByRange(
+    symbol: string,
+    timeframe: Timeframe | string,
+    fromDate: string,
+    toDate: string,
+    destDir: string,
+    options?: OhlcDownloadOptions,
+  ): Promise<OhlcFile[]> {
+    return downloadOhlcByRange(this.restClient, symbol, timeframe, fromDate, toDate, destDir, options);
+  }
+
+  /**
+   * Download the OHLC files of a whole calendar `year` (the current year stops at today, Vietnam
+   * time; a later year is refused). `year` is an integer. See `downloadOhlcByDate` for the rest.
+   */
+  downloadOhlcByYear(
+    symbol: string,
+    timeframe: Timeframe | string,
+    year: number,
+    destDir: string,
+    options?: OhlcDownloadOptions,
+  ): Promise<OhlcFile[]> {
+    return downloadOhlcByYear(this.restClient, symbol, timeframe, year, destDir, options);
+  }
+
+  /**
+   * Download the single 1d file with the whole daily history of `symbol` (`periodStart` and
+   * `periodEnd` of the result are null). See `downloadOhlcByDate` for the rest.
+   */
+  downloadOhlcDailyHistory(symbol: string, destDir: string, options?: OhlcDownloadOptions): Promise<OhlcFile[]> {
+    return downloadOhlcDailyHistory(this.restClient, symbol, destDir, options);
   }
 
   // ---------------------------------------------------------------------------

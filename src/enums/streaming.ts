@@ -15,6 +15,8 @@ export enum StreamingType {
   ORDER = 'orderEvent',
   ORDER_MATCH = 'orderMatchEvent',
   PORTFOLIO = 'clientPortfolioEvent',
+  /** Conditional (FCO) order update; the server's `eventType` on the `fco` topic is `fcoEvent`. */
+  FCO_ORDER = 'fcoEvent',
 }
 
 export enum DataTopic {

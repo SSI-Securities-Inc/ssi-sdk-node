@@ -4,6 +4,7 @@ import { DataType, StreamingChannel, StreamingMethod, StreamingType } from '../e
 import { Dict, pick, toEnum, toInt, toNumber, toOptFloat, toPrice } from '../utils/converter.js';
 import { withDeprecatedAlias } from '../utils/deprecated.js';
 import { parseFcoCommon } from './fco.js';
+import { hideFromInspect } from './inspectMask.js';
 
 function isRecord(value: unknown): value is Dict {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -11,6 +12,18 @@ function isRecord(value: unknown): value is Dict {
 
 function str(value: unknown): string {
   return value === null || value === undefined ? '' : String(value);
+}
+
+/**
+ * `notifyId` as text: a string is kept as is, a finite number or a bigint is written out (0
+ * stays "0"); null, undefined, boolean, NaN/Infinity, object and anything else give "" (the
+ * server never sends those, so they must not turn into the text "true" or "NaN").
+ */
+function notifyIdText(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (typeof value === 'number') return Number.isFinite(value) ? String(value) : '';
+  if (typeof value === 'bigint') return String(value);
+  return '';
 }
 
 /** Text of a field, "" when absent or falsy (the server sends null for unset ones). */
@@ -162,9 +175,14 @@ export function indexTickMessageFromDict(data: unknown): IndexTickMessage {
 }
 
 export interface IntervalMessage {
+  /**
+   * Always `DataType.TRADE`, also for index candles (`trade.index.<code>@1m` / `@5m`): it is not
+   * set from the topic, and the server's candle frame has no `type`.
+   */
   type: DataType;
-  /** Start time of the candle. */
+  /** Start time of the candle (wire `st`), text `yyyy/MM/dd HH:mm:ss`; the frame carries no timezone. */
   intervalTime: string;
+  /** Time of the last tick in the candle (wire `t`), text `yyyy/MM/dd HH:mm:ss`; the frame carries no timezone. */
   tradingTime: string;
   symbol: string;
   open: number;
@@ -374,7 +392,8 @@ export function oddLotMessageFromDict(data: Dict): OddLotMessage {
  *
  * Prices of ATO/ATC/MP orders are words, so `price` is a number when numeric and the order-type
  * word otherwise. Besides the usual cycle an order can report `PD` (accepted, not yet at the
- * exchange) and `RJ` (rejected by the server itself, with `errorCode`).
+ * exchange) and `RJ` (rejected by the server itself; read the reason from `rejectReason` /
+ * `errorMessage`, because `errorCode` is always `""` for now).
  */
 export interface OrderStatusMessage {
   type: StreamingType;
@@ -393,11 +412,18 @@ export interface OrderStatusMessage {
   /** `yyyy/MM/dd HH:mm:ss`. */
   inputTime: string;
   modifiedTime: string;
+  /**
+   * Always the server's `rejectReason` (same text as `rejectReason`); it does NOT fall back to
+   * `errorMessage`. When `rejectReason` is empty this is `""` even if the server sent `errorMessage`;
+   * read `errorMessage` for that text.
+   */
   message: string;
   avgPrice: number | OrderType | string;
   rejectReason: string;
   systemRequestId: string;
+  /** Always `""` for now: the server's stream services do not fill it (server-side TODO). Use `rejectReason` / `errorMessage`. */
   errorCode: string;
+  /** The server's `errorMessage` text, kept apart from `message` / `rejectReason`. */
   errorMessage: string;
   notifyId: string;
   connectionId: string;
@@ -428,7 +454,8 @@ export function orderStatusMessageFromDict(data: Dict): OrderStatusMessage {
     systemRequestId: text(data.systemRequestId),
     errorCode: text(data.errorCode),
     errorMessage: text(data.errorMessage),
-    notifyId: text(data.notifyId),
+    // Not `text`: a notifyId of 0 must stay "0" (`text` drops falsy values).
+    notifyId: notifyIdText(data.notifyId),
     connectionId: text(data.connectionId),
   };
   withDeprecatedAlias(message, 'modifyTime', 'modifiedTime');
@@ -454,7 +481,8 @@ export interface OrderMatchMessage {
 export function orderMatchMessageFromDict(data: Dict): OrderMatchMessage {
   return {
     type: StreamingType.ORDER_MATCH,
-    notifyId: text(data.notifyId),
+    // Not `text`: a notifyId of 0 must stay "0" (`text` drops falsy values).
+    notifyId: notifyIdText(data.notifyId),
     connectionId: text(data.connectionId),
     clientRequestId: text(data.clientRequestId),
     orderId: text(data.orderId),
@@ -488,12 +516,24 @@ export interface PortfolioMessage {
   askAvgPrice?: number;
   tradePrice?: number;
   marketPrice?: number;
+  /** @deprecated Use `floatingPL` (the wire name). Same value; kept so existing code keeps working. */
   floatingPl?: number;
+  /** @deprecated Use `tradingPL` (the wire name). Same value; kept so existing code keeps working. */
   tradingPl?: number;
+  /** Floating profit/loss (wire `floatingPL`). Same value as the deprecated `floatingPl`. */
+  floatingPL?: number;
+  /** Trading profit/loss (wire `tradingPL`). Same value as the deprecated `tradingPl`. */
+  tradingPL?: number;
   positionType: string;
+  /** Server notify id as text (`"0"` stays `"0"`); `""` when absent or null. */
+  notifyId: string;
+  /** Connection that caused the event; `""` when absent or null. */
+  connectionId: string;
 }
 
 export function portfolioMessageFromDict(data: Dict): PortfolioMessage {
+  const floatingPL = toOptFloat(data.floatingPL);
+  const tradingPL = toOptFloat(data.tradingPL);
   return {
     type: StreamingType.PORTFOLIO,
     accountNo: str(data.accountNo),
@@ -508,13 +548,20 @@ export function portfolioMessageFromDict(data: Dict): PortfolioMessage {
     askAvgPrice: toOptFloat(data.askAvgPrice),
     tradePrice: toOptFloat(data.tradePrice),
     marketPrice: toOptFloat(data.marketPrice),
-    floatingPl: toOptFloat(data.floatingPL),
-    tradingPl: toOptFloat(data.tradingPL),
+    floatingPl: floatingPL, // deprecated alias of `floatingPL`
+    tradingPl: tradingPL, // deprecated alias of `tradingPL`
+    // Canonical names (wire names), same values. Placed right after the aliases so that `notifyId`
+    // and `connectionId` stay the last two keys (an existing test relies on that).
+    floatingPL,
+    tradingPL,
     positionType: text(data.positionType),
+    // Not `text`: a notifyId of 0 must stay "0" (`text` drops falsy values).
+    notifyId: notifyIdText(data.notifyId),
+    connectionId: str(data.connectionId),
   };
 }
 
-/** Real-time conditional-order update (`fcoOrderEvent`). */
+/** Real-time conditional-order update (`fcoEvent`, `StreamingType.FCO_ORDER`). */
 export interface FCOOrderUpdateMessage {
   fcoId: string;
   processStatus?: FCOStatus | string;
@@ -534,22 +581,27 @@ export interface FCOOrderUpdateMessage {
 
 export function fcoOrderUpdateMessageFromDict(data: Dict): FCOOrderUpdateMessage {
   const common = parseFcoCommon(data);
-  return {
-    fcoId: common.fcoId,
-    processStatus: toEnum(FCOStatus, data.processStatus) as FCOStatus | string | undefined,
-    matchedQuantity: common.matchedQuantity,
-    isPlaceOrder: common.isPlaceOrder,
-    symbol: common.symbol,
-    quantity: common.quantity,
-    price: str(data.price === undefined || data.price === null ? 0 : data.price),
-    accountNo: common.accountNo,
-    updatedTime: str(data.updatedTime),
-    status: str(data.status),
-    message: str(data.message),
-    username: str(data.username),
-    eventType: str(data.eventType),
-    type: common.type,
-  };
+  // `username` identifies a person: hidden from `console.log` / `util.inspect` (`[redacted]`);
+  // `msg.username`, `JSON.stringify`, `Object.keys` and spreads still see the real value.
+  return hideFromInspect(
+    {
+      fcoId: common.fcoId,
+      processStatus: toEnum(FCOStatus, data.processStatus) as FCOStatus | string | undefined,
+      matchedQuantity: common.matchedQuantity,
+      isPlaceOrder: common.isPlaceOrder,
+      symbol: common.symbol,
+      quantity: common.quantity,
+      price: str(data.price === undefined || data.price === null ? 0 : data.price),
+      accountNo: common.accountNo,
+      updatedTime: str(data.updatedTime),
+      status: str(data.status),
+      message: str(data.message),
+      username: str(data.username),
+      eventType: str(data.eventType),
+      type: common.type,
+    },
+    ['username'],
+  );
 }
 
 // ---------------------------------------------------------------------------

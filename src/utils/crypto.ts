@@ -101,7 +101,8 @@ function privateOp(m: bigint, key: RsaKey): bigint {
  *
  * @param data - UTF-8 string to sign
  * @param privateKey - Base64-encoded XML RSA private key
- * @param encoding - `hex` (REST `X-Signature`) or `base64` (trading WebSocket)
+ * @param encoding - `hex` (default: REST `X-Signature` and the trading WebSocket, whose `auto` mode
+ *   signs hex) or `base64` (only when a trading WebSocket client forces `signatureEncoding: 'base64'`)
  * @throws ValidationError if the key is missing/malformed or the encoding is unknown.
  */
 export function sign(data: string, privateKey: string, encoding: SignatureEncoding = 'hex'): string {

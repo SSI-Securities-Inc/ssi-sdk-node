@@ -15,6 +15,8 @@ import {
 } from '../constants.js';
 import {
   OHLCData,
+  OhlcFile,
+  OhlcDownloadOptions,
   MarketIndexes,
   MarketIndexSummary,
   SecuritiesInfo,
@@ -51,6 +53,12 @@ import {
   requireSymbol,
 } from '../utils/validator.js';
 import { fromBeginningOfDay, fromEndOfDay, todayDateStr } from '../utils/datetime.js';
+import {
+  downloadOhlcByDate,
+  downloadOhlcByRange,
+  downloadOhlcByYear,
+  downloadOhlcDailyHistory,
+} from './ohlcDownload.js';
 
 /** Boards the REST data endpoints serve; DERIVATIVES exists only on the stream/master data. */
 const REST_BOARDS: readonly Board[] = [Board.HOSE, Board.HNX, Board.UPCOM];
@@ -61,19 +69,44 @@ const WEEK_MONTH_REJECTED = (name: string): string =>
 
 /**
  * Rows of a bare-array endpoint. The server answers an empty result with HTTP 200 and
- * `{"code": 204}` (an object, not `[]`), so that marker maps to an empty list.
+ * `{"code": 204}` (an object, not `[]`), so that marker maps to an empty list. A bare HTTP 204
+ * reaches this function as `{}` (the REST client returns `{}` for it) and maps to an empty list
+ * too; so does an object without a `data` key, and `{"data": [...]}` yields its rows. An object
+ * carrying an error `code` (a string or number other than 200/204, compared trimmed) throws
+ * `APIError` even when `data` holds a list or is empty: an error is never an empty result.
  */
 function rows(data: unknown, what: string): Dict[] {
   if (Array.isArray(data)) return data as Dict[];
   if (isNoContent(data)) return [];
+  if (typeof data === 'object' && data !== null) {
+    const { data: items, code } = data as Dict;
+    // The code is checked before `data` is trusted (fail closed): only absent/200/204 pass.
+    const codeOk =
+      code === null ||
+      code === undefined ||
+      ((typeof code === 'string' || typeof code === 'number') && ['200', '204'].includes(String(code).trim()));
+    if (!codeOk) throw new APIError(`Error code in response while reading ${what}`, undefined, undefined, data);
+    if (Array.isArray(items)) return items as Dict[];
+    if (items === null || items === undefined) return [];
+  }
   throw new APIError(`Unexpected response format while reading ${what}`, undefined, undefined, data);
 }
 
-/** The `data` rows of an enveloped endpoint (`{"data": [...], ...}`). */
+/**
+ * The `data` rows of an enveloped endpoint (`{"data": [...], ...}`). Like `rows`, an object
+ * carrying an error `code` (a string or number other than 200/204, compared trimmed) throws
+ * `APIError` even when `data` holds a list or is empty: an error is never an empty result.
+ */
 function dataRows(data: unknown, what: string): Dict[] {
   if (isNoContent(data)) return [];
   if (typeof data === 'object' && data !== null && !Array.isArray(data)) {
-    const items = (data as Dict).data;
+    const { data: items, code } = data as Dict;
+    // The code is checked before `data` is trusted (fail closed): only absent/200/204 pass.
+    const codeOk =
+      code === null ||
+      code === undefined ||
+      ((typeof code === 'string' || typeof code === 'number') && ['200', '204'].includes(String(code).trim()));
+    if (!codeOk) throw new APIError(`Error code in response while reading ${what}`, undefined, undefined, data);
     if (items === null || items === undefined) return [];
     if (Array.isArray(items)) return items as Dict[];
   }
@@ -94,6 +127,32 @@ function restBoard(board: Board | string | undefined): Board | undefined {
     throw new ValidationError(`board must be one of ${REST_BOARDS.join(', ')}, got '${String(board)}'`);
   }
   return resolved;
+}
+
+const INDEX_SUMMARY_DATE_RE = /^(\d{4})\/(\d{2})\/(\d{2})$/;
+
+/**
+ * Check the `tradingDate` of an index/board summary before any request: a real calendar date as
+ * `yyyy/MM/dd` (what the server's IndexSummaryValidator accepts: exact format, year 0001-9999;
+ * it answers 400213 otherwise). Counted by hand rather than with `Date`, which turns years 0-99
+ * into 1900-1999. The value is echoed in the error only as short, printable text.
+ *
+ * @throws ValidationError when it is not such a date (an empty value is rejected earlier by
+ *   `requireNonEmpty` as "required").
+ */
+function requireIndexSummaryDate(tradingDate: unknown): void {
+  const match = typeof tradingDate === 'string' ? INDEX_SUMMARY_DATE_RE.exec(tradingDate) : null;
+  if (match !== null) {
+    const [year, month, day] = [Number(match[1]), Number(match[2]), Number(match[3])];
+    const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+    const daysInMonth = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    if (year >= 1 && month >= 1 && month <= 12 && day >= 1 && day <= daysInMonth[month - 1]) return;
+  }
+  const shown =
+    typeof tradingDate === 'string'
+      ? `'${tradingDate.slice(0, 32).replace(/[^\x20-\x7e]/g, '?')}${tradingDate.length > 32 ? '...' : ''}'`
+      : `${/^[aeiou]/.test(typeof tradingDate) ? 'an' : 'a'} ${typeof tradingDate}`; // "an object", "a number"
+  throw new ValidationError(`tradingDate must be formatted YYYY/MM/DD, got ${shown}`);
 }
 
 function checkTimeframe(timeframe: Timeframe | string): Timeframe {
@@ -300,14 +359,70 @@ export class MarketDataService {
     throw new ValidationError(WEEK_MONTH_REJECTED('1M'));
   }
 
-  /** Bulk download is not implemented: the server has no `data/file` endpoint yet. */
-  async downloadOhlc1Minute(_symbol: string): Promise<Dict> {
-    throw new Error('OHLC download is not implemented yet');
+  // ---------------------------------------------------------------------------
+  // OHLC file download (Parquet files; Node only)
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Download the OHLC file(s) that cover one day to `destDir` (same as `downloadOhlcByRange` with
+   * `date` as both ends). The SDK asks the server for the link and downloads; it does not read
+   * Parquet. Files are whole weeks (1m) or months (15m), so they can hold rows outside `date`.
+   *
+   * @param symbol - Ticker, 1-12 ASCII letters/digits (sent in upper case).
+   * @param timeframe - `1m` or `15m` (use `downloadOhlcDailyHistory` for 1d).
+   * @param date - `YYYY/MM/DD`, not later than today (Vietnam time).
+   * @param destDir - Directory to write into (created if missing).
+   * @param options - `overwrite` (default false: keep a file that is already there), `signal`, and limits.
+   * @returns The files, oldest first; `[]` when the server has no data. No link or token inside.
+   * @throws ValidationError for bad input (before any request); APIError / AuthenticationError /
+   *   ForbiddenError / RateLimitError for server and transfer failures (a file that finished stays).
+   */
+  downloadOhlcByDate(
+    symbol: string,
+    timeframe: Timeframe | string,
+    date: string,
+    destDir: string,
+    options?: OhlcDownloadOptions,
+  ): Promise<OhlcFile[]> {
+    return downloadOhlcByDate(this.restClient, symbol, timeframe, date, destDir, options);
   }
 
-  /** Bulk download is not implemented: the server has no `data/file` endpoint yet. */
-  async downloadOhlc1Day(_symbol: string): Promise<Dict> {
-    throw new Error('OHLC download is not implemented yet');
+  /**
+   * Download the OHLC files that cover `[fromDate, toDate]` to `destDir`. 1m ranges are split into
+   * pieces of at most two calendar months (the server's limit); a border week is downloaded once.
+   * `toDate` may not be later than today (Vietnam time). See `downloadOhlcByDate` for the rest.
+   */
+  downloadOhlcByRange(
+    symbol: string,
+    timeframe: Timeframe | string,
+    fromDate: string,
+    toDate: string,
+    destDir: string,
+    options?: OhlcDownloadOptions,
+  ): Promise<OhlcFile[]> {
+    return downloadOhlcByRange(this.restClient, symbol, timeframe, fromDate, toDate, destDir, options);
+  }
+
+  /**
+   * Download the OHLC files of a whole calendar `year` (the current year stops at today, Vietnam
+   * time; a later year is refused). `year` is an integer. See `downloadOhlcByDate` for the rest.
+   */
+  downloadOhlcByYear(
+    symbol: string,
+    timeframe: Timeframe | string,
+    year: number,
+    destDir: string,
+    options?: OhlcDownloadOptions,
+  ): Promise<OhlcFile[]> {
+    return downloadOhlcByYear(this.restClient, symbol, timeframe, year, destDir, options);
+  }
+
+  /**
+   * Download the single 1d file with the whole daily history of `symbol` (`periodStart` and
+   * `periodEnd` of the result are null). See `downloadOhlcByDate` for the rest.
+   */
+  downloadOhlcDailyHistory(symbol: string, destDir: string, options?: OhlcDownloadOptions): Promise<OhlcFile[]> {
+    return downloadOhlcDailyHistory(this.restClient, symbol, destDir, options);
   }
 
   // ---------------------------------------------------------------------------
@@ -358,6 +473,7 @@ export class MarketDataService {
   ): Promise<MarketIndexSummary | undefined> {
     requireNonEmpty(index, 'index');
     requireNonEmpty(tradingDate, 'tradingDate');
+    requireIndexSummaryDate(tradingDate);
     return (await this.fetchIndexSummary(index, undefined, tradingDate))[0];
   }
 
@@ -372,6 +488,7 @@ export class MarketDataService {
   ): Promise<MarketIndexSummary | undefined> {
     requireNonEmpty(board, 'board');
     requireNonEmpty(tradingDate, 'tradingDate');
+    requireIndexSummaryDate(tradingDate);
     return (await this.fetchIndexSummary(undefined, board, tradingDate))[0];
   }
 

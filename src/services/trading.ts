@@ -218,7 +218,10 @@ export function buildMaxBuySell(accountNo: string, symbol: string, price?: Price
   return maxBuySellToParams({ accountNo, symbol, price });
 }
 
-/** A batch holds 1..`limit` orders (`Config.maxBatchOrders`; the server's default is 20). */
+/**
+ * A batch holds 1..`limit` orders (`Config.maxBatchOrders`; the SDK's default is 20, the server's code
+ * default is 50 and is set per environment, production value not confirmed).
+ */
 export function checkBatch<T>(orders: readonly T[], limit: number = MAX_BATCH_ORDERS): T[] {
   if (!Array.isArray(orders) || orders.length === 0) {
     throw new ValidationError('a batch needs at least one order');
@@ -271,15 +274,19 @@ export function signAndEncode(payload: Dict, privateKey: string): { body: string
 }
 
 /**
- * `from`/`to` are `YYYY/MM/DD HH:MM:SS` (a bare `YYYY/MM/DD` is accepted too) and `from <= to`.
+ * `from`/`to` are dates only, `YYYY/MM/DD`, and `from <= to` (REST `getFcoByDate` and WebSocket
+ * `fco.list` both use this). A value that carries a time (`2026/12/01 00:00:00`) throws a
+ * `ValidationError` before anything is sent: the server answers 400213, and the SDK does not
+ * cut the time off silently. An omitted (`undefined`) date means no filter; an empty string or
+ * `null` is still rejected, as before. Creating an FCO is different and still needs the time.
  */
 export function buildFcoList(req: FCOListRequest): Dict {
   requireNonEmpty(req.accountNo, 'accountNo');
   if (req.fromDate !== undefined && req.toDate !== undefined) {
-    requireDateRange(req.fromDate, req.toDate, { allowTime: true });
+    requireDateRange(req.fromDate, req.toDate);
   } else {
-    if (req.fromDate !== undefined) parseDateArg(req.fromDate, 'from', { allowTime: true });
-    if (req.toDate !== undefined) parseDateArg(req.toDate, 'to', { allowTime: true });
+    if (req.fromDate !== undefined) parseDateArg(req.fromDate, 'from');
+    if (req.toDate !== undefined) parseDateArg(req.toDate, 'to');
   }
   return fcoListRequestToParams(req);
 }
@@ -479,7 +486,8 @@ export class TradingService {
 
   /**
    * Place a batch of orders in one signed request (`POST /order/batch`), at most
-   * `Config.maxBatchOrders` (the server's default is 20).
+   * `Config.maxBatchOrders` (the SDK's default is 20; the server's code default is 50 and is set per
+   * environment, production value not confirmed).
    *
    * All orders are validated first and the server accepts or rejects the batch as a whole.
    * `batchRequestId` is random and `batchRequestTime` is the current time; the request is signed
@@ -554,7 +562,10 @@ export class TradingService {
     return this.fetchFcoList({ accountNo, processStatus, pageIndex, pageSize });
   }
 
-  /** FCO orders in a date range (`YYYY/MM/DD HH:MM:SS`; a bare date is accepted). */
+  /**
+   * FCO orders in a date range. Dates only, `YYYY/MM/DD`: a value with a time throws a
+   * `ValidationError` before any request is sent (the time is not cut silently).
+   */
   getFcoByDate(
     accountNo: string,
     fromDate: string,

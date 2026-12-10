@@ -16,6 +16,7 @@ export {
   SSIError,
   APIError,
   AuthenticationError,
+  ForbiddenError,
   RateLimitError,
   WebSocketError,
   TradingWSError,
@@ -95,6 +96,8 @@ export {
   MUTATING_METHODS,
   buildCommand,
   unwrap,
+  tradingEventFromFrame,
+  TradingEvent,
 } from './transport/index.js';
 export type {
   MessageHandler,
@@ -104,7 +107,17 @@ export type {
   ConnectionState,
   TradingWSResponse,
   TradingWSClientOptions,
+  TradingEventKind,
 } from './transport/index.js';
+
+export type { CloseInfo } from './transport/closeInfo.js';
+
+export type {
+  SubscribeAckResult,
+  SubscribeAckRejection,
+  SubscribeRejectCategory,
+} from './models/tradingWsAck.js';
+export type { SubscribeAckOptions } from './transport/tradingWs.js';
 
 // ---------------------------------------------------------------------------
 // Utilities

@@ -136,14 +136,28 @@ export const TOPIC_MARKET_FLAG = 'market.flag';
 // Order request ids: the server rejects anything longer than 20 characters.
 export const MAX_CLIENT_REQUEST_ID_LENGTH = 20;
 
-// Server MaxBatchOrderCount (its default): Config.maxBatchOrders overrides it.
+// SDK default batch size (20); Config.maxBatchOrders overrides it. The server's own limit is
+// MaxBatchOrderCount (server code default 50, set per environment; the production value
+// is not confirmed), so set maxBatchOrders to the limit your environment uses.
 export const MAX_BATCH_ORDERS = 20;
 
 // WebSocket reconnect policy (ms)
 export const WS_RECONNECT_MAX_DELAY_MS = 60_000; // upper bound of the exponential backoff
 export const WS_RATE_LIMIT_BACKOFF_MS = 30_000; // minimum wait after the server answers 429 on connect
+export const WS_RATE_LIMIT_MAX_WAIT_MS = 180_000; // maximum wait after a 429, whatever retryAfter says
 export const WS_TOKEN_REFRESH_LEAD_MS = 60_000; // reconnect with a fresh token this long before expiry
+// Longest single wait (24 h) before the stream looks at the token expiry again. An expiry further away
+// is waited out in steps of this size on the same socket. Well under the setTimeout limit of 2147483647 ms
+// (about 24.8 days), above which Node fires after 1 ms.
+export const WS_TOKEN_REFRESH_MAX_WAIT_MS = 86_400_000;
+// Shortest gap between two proactive token refreshes in a row (30 s). When the expiry right after a
+// refresh is still past or inside the lead, the next refresh is held until this much time has gone
+// by (measured on a monotonic clock), so the stream cannot refresh and reconnect in a tight loop.
+// The first proactive refresh after connect() is never held.
+export const WS_TOKEN_REFRESH_MIN_INTERVAL_MS = 30_000;
 export const WS_SERVER_MAX_CONNECTIONS = 10; // the server allows this many sockets per client
 
-// The stream server's MaxMessageSize is 4096 bytes: keep every frame we send under it.
+// FastConnect.Stream does not enforce a frame size limit in its code. We still keep every frame
+// we send under 4000 bytes as a precaution (a gateway or proxy in front may limit frames): a
+// long topic list is split over several subscribe/unsubscribe frames.
 export const WS_MAX_FRAME_BYTES = 4000;

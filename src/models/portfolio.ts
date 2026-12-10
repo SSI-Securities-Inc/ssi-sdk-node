@@ -8,6 +8,7 @@ import {
   toFloat,
   toInt,
   toNumber,
+  toOptFloat,
   toOptInt,
   toPrice,
 } from '../utils/converter.js';
@@ -40,6 +41,19 @@ export function accountBalanceToParams(req: AccountBalanceRequest): Dict {
   return params;
 }
 
+/**
+ * Equity account balance.
+ *
+ * For equity accounts the server currently sends `interestLoan`, `overdueFeeLoan`,
+ * `advancedCashT0`, `advancedCashT1` and `dividend` as `null` (or leaves them out) because its
+ * cash source has no matching value. These five numeric fields keep their type and read `0`
+ * in that case, which looks the same as a real 0. The `has<Field>` flags at the end tell them
+ * apart: a flag is `true` only when THAT response carried a number for the field (a real
+ * `"0"` / `0` counts), `false` when it was `null` or missing. The flags are set per response,
+ * not by account type. The flags are always set by the SDK; they are optional in the type only
+ * so that literals you build yourself for this type keep compiling. (Making the fields
+ * `null`-able would break the API; left for a major version.)
+ */
 export interface EquityAccountBalance {
   accountNo: string;
   accountBalance: number;
@@ -60,6 +74,36 @@ export interface EquityAccountBalance {
   advanceCashT1: number;
   holdSubscription: number;
   dividend: number;
+  /**
+   * `true` when the response carried a number for `interestLoan` (a real 0 counts); `false` for null/missing.
+   * Always set by the SDK; optional only to keep user-built literals of this type compiling.
+   */
+  hasInterestLoan?: boolean;
+  /**
+   * `true` when the response carried a number for `overdueFeeLoan` (a real 0 counts); `false` for null/missing.
+   * Always set by the SDK; optional only to keep user-built literals of this type compiling.
+   */
+  hasOverdueFeeLoan?: boolean;
+  /**
+   * `true` when the response carried a number for `advancedCashT0` (a real 0 counts); `false` for null/missing.
+   * Always set by the SDK; optional only to keep user-built literals of this type compiling.
+   */
+  hasAdvanceCashT0?: boolean;
+  /**
+   * `true` when the response carried a number for `advancedCashT1` (a real 0 counts); `false` for null/missing.
+   * Always set by the SDK; optional only to keep user-built literals of this type compiling.
+   */
+  hasAdvanceCashT1?: boolean;
+  /**
+   * `true` when the response carried a number for `dividend` (a real 0 counts); `false` for null/missing.
+   * Always set by the SDK; optional only to keep user-built literals of this type compiling.
+   */
+  hasDividend?: boolean;
+}
+
+/** `true` when the value is a number or a numeric text (so a real 0 counts), `false` for null/missing/invalid. */
+function carriesNumber(value: unknown): boolean {
+  return toOptFloat(value) !== undefined;
 }
 
 export function equityAccountBalanceFromDict(data: Dict): EquityAccountBalance {
@@ -83,6 +127,11 @@ export function equityAccountBalanceFromDict(data: Dict): EquityAccountBalance {
     advanceCashT1: toFloat(pick(data, ['advancedCashT1', 'advanceCashT1'])),
     holdSubscription: toFloat(data.holdSubscription),
     dividend: toFloat(data.dividend),
+    hasInterestLoan: carriesNumber(data.interestLoan),
+    hasOverdueFeeLoan: carriesNumber(data.overdueFeeLoan),
+    hasAdvanceCashT0: carriesNumber(pick(data, ['advancedCashT0', 'advanceCashT0'])),
+    hasAdvanceCashT1: carriesNumber(pick(data, ['advancedCashT1', 'advanceCashT1'])),
+    hasDividend: carriesNumber(data.dividend),
   };
 }
 

@@ -19,6 +19,7 @@ import {
   toJsonNumber,
   toOptFloat,
 } from '../utils/converter.js';
+import { hideFromInspect } from './inspectMask.js';
 import type { NumberLike, PriceLike } from './trading.js';
 
 /** The server's responses encode the trigger operator as a number; requests use the name. */
@@ -216,24 +217,30 @@ export interface FCOInfo {
 export function fcoInfoFromDict(data: Dict): FCOInfo {
   const paramsRaw = pick<unknown>(data, ['params', 'fco_params', 'fcoParams']);
   const common = parseFcoCommon(data);
-  return {
-    fcoId: common.fcoId,
-    clientId: str(pick(data, ['username', 'Username'], '')),
-    accountNo: common.accountNo,
-    quantity: common.quantity,
-    price: str(data.price),
-    priceSlip: toOptFloat(data.priceSlip),
-    symbol: common.symbol,
-    type: common.type,
-    fromDate: str(data.from),
-    toDate: str(data.to),
-    matchedQuantity: common.matchedQuantity,
-    isPlaceOrder: common.isPlaceOrder,
-    status: toEnum(FCOStatus, data.status) as FCOStatus | string | undefined,
-    detail: str(data.detail),
-    params: isRecord(paramsRaw) ? fcoParamsFromDict(paramsRaw) : undefined,
-    orderType: toEnum(OrderType, data.orderType) as OrderType | string | undefined,
-  };
+  // `clientId` is the user identifier (the server's `username`). It is hidden from `console.log` /
+  // `util.inspect` (shown as `[redacted]`), but `info.clientId`, `JSON.stringify`, `Object.keys`
+  // and spreads still see the real value.
+  return hideFromInspect(
+    {
+      fcoId: common.fcoId,
+      clientId: str(pick(data, ['username', 'Username'], '')),
+      accountNo: common.accountNo,
+      quantity: common.quantity,
+      price: str(data.price),
+      priceSlip: toOptFloat(data.priceSlip),
+      symbol: common.symbol,
+      type: common.type,
+      fromDate: str(data.from),
+      toDate: str(data.to),
+      matchedQuantity: common.matchedQuantity,
+      isPlaceOrder: common.isPlaceOrder,
+      status: toEnum(FCOStatus, data.status) as FCOStatus | string | undefined,
+      detail: str(data.detail),
+      params: isRecord(paramsRaw) ? fcoParamsFromDict(paramsRaw) : undefined,
+      orderType: toEnum(OrderType, data.orderType) as OrderType | string | undefined,
+    },
+    ['clientId'],
+  );
 }
 
 export interface FCOListResponse {
@@ -579,10 +586,24 @@ export function fcoCancelToPayload(req: FCOCancelRequest): Dict {
 
 export interface FCOCancelResponse {
   fcoId: string;
+  /**
+   * The user identifier the server took from the token; `""` when absent or null. It identifies a
+   * person, so the property is NOT enumerable: it stays out of `console.log`, `util.inspect`,
+   * `JSON.stringify`, `Object.keys` and spreads. Read it explicitly (`response.username`); never
+   * log it.
+   */
+  readonly username: string;
 }
 
 export function fcoCancelResponseFromDict(data: Dict): FCOCancelResponse {
-  return { fcoId: str(data.fcoId) };
+  const response = { fcoId: str(data.fcoId) };
+  Object.defineProperty(response, 'username', {
+    value: str(data.username),
+    enumerable: false,
+    writable: false,
+    configurable: true,
+  });
+  return response as FCOCancelResponse;
 }
 
 // ---------------------------------------------------------------------------

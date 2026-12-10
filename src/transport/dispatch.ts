@@ -53,14 +53,67 @@ export function routesOf(message: Frame): string[] {
   return [];
 }
 
+const ACK_REJECTED_LIMIT = 'Rejected (subscription limit reached)';
+// The limit category is last so an error ack keeps the category it always got.
+const ACK_CATEGORIES = ['Denied (account)', 'Denied (scope)', 'Invalid', ACK_REJECTED_LIMIT] as const;
+
 /** A category for a failed ack (never the server text), for logs. `null` when not a failed ack. */
 export function ackErrorCategory(message: Frame): string | null {
   if (!isAck(message) || String(message.status).toLowerCase() !== 'error') return null;
   const text = String(message.message || '').toLowerCase();
-  for (const category of ['Denied (account)', 'Denied (scope)', 'Invalid']) {
+  for (const category of ACK_CATEGORIES) {
     if (text.includes(category.toLowerCase())) return category;
   }
   return 'error';
+}
+
+/** Lower-case ASCII letters only, so string offsets stay the same as in the original. */
+function asciiLower(value: string): string {
+  return value.replace(/[A-Z]/g, (c) => String.fromCharCode(c.charCodeAt(0) + 32));
+}
+
+/**
+ * For an `ok` ack that still refused part of the request (its message carries Invalid / Denied /
+ * Rejected sections, e.g. `Subscribed to 3 topic(s). Rejected (subscription limit reached): 2
+ * topic(s)`), a short summary of categories and counts such as `Invalid x2, Rejected (subscription
+ * limit reached) x1 (total 3)`; `null` when nothing was refused or the frame is not an `ok` ack.
+ * The summary never contains the server text or a topic name (order/portfolio topics carry an
+ * account number), so it is safe to log.
+ */
+export function ackPartialRejection(message: Frame): string | null {
+  if (!isAck(message) || String(message.status).toLowerCase() !== 'ok') return null;
+  const text = message.message;
+  if (typeof text !== 'string' || text === '') return null;
+
+  // Sections look like ". <category>: <detail>"; find where each one starts.
+  const lower = asciiLower(text);
+  const starts: { category: string; start: number; detail: number }[] = [];
+  for (const category of ACK_CATEGORIES) {
+    const marker = `. ${asciiLower(category)}:`;
+    const at = lower.indexOf(marker);
+    if (at >= 0) starts.push({ category, start: at, detail: at + marker.length });
+  }
+  if (starts.length === 0) return null;
+  starts.sort((a, b) => a.start - b.start);
+
+  const parts: string[] = [];
+  let total = 0;
+  starts.forEach((section, i) => {
+    const end = i + 1 < starts.length ? starts[i + 1].start : text.length;
+    const detail = text.slice(section.detail, end).trim();
+    let count: number;
+    if (section.category === ACK_REJECTED_LIMIT) {
+      // "<n> topic(s)": read only the leading number (at most 9 digits).
+      const digits = /^\d{1,9}/.exec(detail);
+      const n = digits ? Number(digits[0]) : 0;
+      count = n > 0 ? n : 1;
+    } else {
+      count = Math.max(1, detail.split(',').filter((entry) => entry.trim() !== '').length);
+    }
+    total += count;
+    parts.push(`${section.category} x${count}`);
+  });
+  return `${parts.join(', ')} (total ${total})`;
 }
 
 function jsonBytes(value: unknown): number {

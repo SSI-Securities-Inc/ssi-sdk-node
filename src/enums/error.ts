@@ -61,4 +61,23 @@ export enum ServerErrorCode {
   INDEX_SUMMARY_NEEDS_ONE_OF = 504207,
   SECURITIES_INFO_NEEDS_ONE_OF = 504208,
   SECURITIES_SUMMARY_NEEDS_SYMBOL_XOR_INDEX = 504209,
+
+  // Names follow the `msg` text of the server's error-code-mapping.json (FastConnect.Consumer.Api); the meaning is
+  // not confirmed by the server team (meaning not confirmed). 401106-401108 and 500100/500101 can mean something else on
+  // FastConnect.Data.Api and the trading APIs (for 500100/500101 the Vietnamese `msg_vi` differs from `msg`: an internal
+  // error at the trading engine / the order router), so branch on the number plus the API, not on the name alone.
+  // 401106-401108 are also refresh failures that need a new OTP (see REFRESH_REAUTH_CODES). This enum is the SDK's list
+  // of recognised codes (there is no separate "known" set): recognising a code does not change how an error is mapped or retried.
+  /** 401106 `Invalid token type: expected refresh token.` Part of the SDK's re-authenticate set. */
+  REFRESH_TOKEN_WRONG_TYPE = 401106,
+  /** 401107 `Refresh token missing jti claim.` Part of the SDK's re-authenticate set. */
+  REFRESH_TOKEN_MISSING_JTI = 401107,
+  /** 401108 `Refresh token missing key_id claim.` Part of the SDK's re-authenticate set. */
+  REFRESH_TOKEN_MISSING_KEY_ID = 401108,
+  /** 499 `Request cancelled`. */
+  REQUEST_CANCELLED = 499,
+  /** 500100 `Token verification failed: client_id mismatch.` (the mapping's Vietnamese text says "internal error at the trading engine"). */
+  TOKEN_CLIENT_ID_MISMATCH = 500100,
+  /** 500101 `Token verification failed: scopes claim missing.` (the mapping's Vietnamese text says "internal error at the order router"). */
+  TOKEN_SCOPES_CLAIM_MISSING = 500101,
 }

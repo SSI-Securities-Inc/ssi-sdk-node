@@ -68,6 +68,15 @@ export class AuthenticationError extends SSIError {
 }
 
 /**
+ * HTTP 403 (or a WebSocket refusal frame `{"code":403}`): the credentials were accepted but the
+ * caller is not allowed to do this (for example a missing scope). A subclass of
+ * `AuthenticationError`, so an older `catch (e) { if (e instanceof AuthenticationError) }` still
+ * catches it; check `instanceof ForbiddenError` first (or `statusCode === 403`) to tell it from a
+ * 401. The message never names the scope or the token.
+ */
+export class ForbiddenError extends AuthenticationError {}
+
+/**
  * The API rate limit was exceeded.
  *
  * The server sends `X-RateLimit-Limit`/`X-RateLimit-Remaining` and, on 429, `Retry-After`. It

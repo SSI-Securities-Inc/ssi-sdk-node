@@ -31,6 +31,7 @@ import {
   requestMessageToDict,
   tradeMessageFromDict,
 } from '../models/streaming.js';
+import type { CloseInfo } from '../transport/closeInfo.js';
 import { Frame, splitSubscriptions } from '../transport/dispatch.js';
 import { ConnectionEvent } from '../transport/reconnect.js';
 import { MessageHandler, WebSocketClient } from '../transport/websocketClient.js';
@@ -307,6 +308,24 @@ export class StreamingService {
   }
   set onConnection(callback: ConnectionCallback | undefined) {
     this.wsClient.onState = callback ?? null;
+  }
+
+  /**
+   * Called once each time the server closes the socket or it drops (code 1006 when there was no
+   * close frame); not called when you `disconnect()` or the SDK cycles the socket itself. Errors
+   * in the callback are swallowed. `info.reason` is server text for humans, cut to 120
+   * characters; do not branch on it. Reconnect behaviour is unchanged.
+   */
+  get onClose(): ((info: CloseInfo) => void) | undefined {
+    return this.wsClient.onClose ?? undefined;
+  }
+  set onClose(callback: ((info: CloseInfo) => void) | undefined) {
+    this.wsClient.onClose = callback ?? null;
+  }
+
+  /** The last close the server (or a drop) caused; `null` before the first one and after `connect()`. */
+  get lastCloseInfo(): CloseInfo | null {
+    return this.wsClient.lastCloseInfo;
   }
 
   get isConnected(): boolean {

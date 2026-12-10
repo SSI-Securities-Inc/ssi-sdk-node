@@ -25,6 +25,21 @@ function optText(value: unknown): string | undefined {
   return v === undefined ? undefined : String(v);
 }
 
+/**
+ * The text of a price/value field exactly as the server sent it: a string is kept as is (not
+ * trimmed or parsed); a finite JSON number becomes its decimal text without an exponent (digits
+ * that `JSON.parse` already rounded cannot be recovered); null, missing and anything else give `""`.
+ */
+function rawText(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (typeof value === 'bigint') return value.toString();
+  if (typeof value !== 'number' || !Number.isFinite(value)) return '';
+  const text = String(value);
+  if (!/e/i.test(text)) return text;
+  if (Number.isInteger(value)) return BigInt(value).toString();
+  return value.toFixed(20).replace(/0+$/, '').replace(/\.$/, '');
+}
+
 // ---------------------------------------------------------------------------
 // OHLC
 // ---------------------------------------------------------------------------
@@ -66,6 +81,24 @@ export interface OHLCData {
   closePrice: number;
   volume: number;
   value: number;
+  /**
+   * Raw text companions of the price/value fields above, exactly as the server sent them (a JSON
+   * number is converted to its text). `""` when the field is missing or null. Use these (or a decimal
+   * library) when you need exact decimal precision: the `number` fields are approximate.
+   * Always set by the SDK; optional only so that user-built literals of this type keep compiling.
+   */
+  /** Text of the server's `open`. */
+  openPriceRaw?: string;
+  /** Text of the server's `high`. */
+  highPriceRaw?: string;
+  /** Text of the server's `low`. */
+  lowPriceRaw?: string;
+  /** Text of the server's `close`. */
+  closePriceRaw?: string;
+  /** Text of the server's `volume`. */
+  volumeRaw?: string;
+  /** Text of the server's `value`. */
+  valueRaw?: string;
 }
 
 export function ohlcFromList(data: Dict[]): OHLCData[] {
@@ -78,6 +111,12 @@ export function ohlcFromList(data: Dict[]): OHLCData[] {
     closePrice: toNumber(item.close),
     volume: toInt(item.volume),
     value: toNumber(item.value),
+    openPriceRaw: rawText(item.open),
+    highPriceRaw: rawText(item.high),
+    lowPriceRaw: rawText(item.low),
+    closePriceRaw: rawText(item.close),
+    volumeRaw: rawText(item.volume),
+    valueRaw: rawText(item.value),
   }));
 }
 
@@ -130,6 +169,40 @@ export interface MarketIndexSummary {
   totalSellForeignValue?: number;
   netPurchasesForeignVolume?: number;
   netPurchasesForeignValue?: number;
+  /**
+   * Raw text companions of the price/value fields above, exactly as the server sent them (a JSON
+   * number is converted to its text). `""` when the field is missing or null. Use these (or a decimal
+   * library) when you need exact decimal precision: the `number` fields are approximate.
+   * Always set by the SDK; optional only so that user-built literals of this type keep compiling.
+   */
+  /** Text of the server's `totalTradeValue`. */
+  totalTradeValueRaw?: string;
+  /** Text of the server's `totalMatchValue`. */
+  totalMatchValueRaw?: string;
+  /** Text of the server's `totalDealValue`. */
+  totalDealValueRaw?: string;
+  /** Text of the server's `indexChange`. */
+  indexChangeRaw?: string;
+  /** Text of the server's `indexChangePercentage`. */
+  indexChangePercentRaw?: string;
+  /** Text of the server's `indexValue`. */
+  indexValueRaw?: string;
+  /** Text of the server's `totalPropBuyValue`. */
+  totalPropBuyValueRaw?: string;
+  /** Text of the server's `totalPropSellValue`. */
+  totalPropSellValueRaw?: string;
+  /** Text of the server's `totalBuyForeign`. */
+  totalBuyForeignRaw?: string;
+  /** Text of the server's `totalBuyForeignValue`. */
+  totalBuyForeignValueRaw?: string;
+  /** Text of the server's `totalSellForeign`. */
+  totalSellForeignRaw?: string;
+  /** Text of the server's `totalSellForeignValue`. */
+  totalSellForeignValueRaw?: string;
+  /** Text of the server's `netPurchasesForeignVolume`. */
+  netPurchasesForeignVolumeRaw?: string;
+  /** Text of the server's `netPurchasesForeignValue`. */
+  netPurchasesForeignValueRaw?: string;
 }
 
 export function marketIndexSummaryFromList(data: Dict[]): MarketIndexSummary[] {
@@ -159,6 +232,20 @@ export function marketIndexSummaryFromList(data: Dict[]): MarketIndexSummary[] {
     totalSellForeignValue: toOptFloat(item.totalSellForeignValue),
     netPurchasesForeignVolume: toOptFloat(item.netPurchasesForeignVolume),
     netPurchasesForeignValue: toOptFloat(item.netPurchasesForeignValue),
+    totalTradeValueRaw: rawText(item.totalTradeValue),
+    totalMatchValueRaw: rawText(item.totalMatchValue),
+    totalDealValueRaw: rawText(item.totalDealValue),
+    indexChangeRaw: rawText(item.indexChange),
+    indexChangePercentRaw: rawText(item.indexChangePercentage),
+    indexValueRaw: rawText(item.indexValue),
+    totalPropBuyValueRaw: rawText(item.totalPropBuyValue),
+    totalPropSellValueRaw: rawText(item.totalPropSellValue),
+    totalBuyForeignRaw: rawText(item.totalBuyForeign),
+    totalBuyForeignValueRaw: rawText(item.totalBuyForeignValue),
+    totalSellForeignRaw: rawText(item.totalSellForeign),
+    totalSellForeignValueRaw: rawText(item.totalSellForeignValue),
+    netPurchasesForeignVolumeRaw: rawText(item.netPurchasesForeignVolume),
+    netPurchasesForeignValueRaw: rawText(item.netPurchasesForeignValue),
   }));
 }
 
@@ -168,6 +255,10 @@ export function marketIndexSummaryFromList(data: Dict[]): MarketIndexSummary[] {
 export interface SecuritiesInfo {
   symbol: string;
   board?: Board | string;
+  /**
+   * @deprecated The server does not send this field (it sends `iIndex`, a different value), so it
+   * is always `undefined`. Kept for compatibility; it will be removed in a major version.
+   */
   index?: string;
   symbolNameVi?: string;
   symbolNameEn?: string;
@@ -187,6 +278,24 @@ export interface SecuritiesInfo {
   settlementPrice?: number;
   /** Security type code. */
   stockType?: string;
+  /**
+   * Raw text companions of the price/value fields above, exactly as the server sent them (a JSON
+   * number is converted to its text). `""` when the field is missing or null. Use these (or a decimal
+   * library) when you need exact decimal precision: the `number` fields are approximate.
+   * Always set by the SDK; optional only so that user-built literals of this type keep compiling.
+   */
+  /** Text of the server's `cwExercisePrice`. */
+  cwExercisePriceRaw?: string;
+  /** Text of the server's `cwExecutionRatio`. */
+  cwExecutionRatioRaw?: string;
+  /** Text of the server's `iIndex`. */
+  iIndexRaw?: string;
+  /** Text of the server's `iNav`. */
+  iNavRaw?: string;
+  /** Text of the server's `openInterest`. */
+  openInterestRaw?: string;
+  /** Text of the server's `settlementPrice`. */
+  settlementPriceRaw?: string;
 }
 
 /**
@@ -221,6 +330,12 @@ export function securitiesInfoFromList(data: Dict[]): SecuritiesInfo[] {
     openInterest: toOptFloat(item.openInterest),
     settlementPrice: toOptFloat(item.settlementPrice),
     stockType: optText(item.stockType),
+    cwExercisePriceRaw: rawText(item.cwExercisePrice),
+    cwExecutionRatioRaw: rawText(item.cwExecutionRatio),
+    iIndexRaw: rawText(item.iIndex),
+    iNavRaw: rawText(item.iNav),
+    openInterestRaw: rawText(item.openInterest),
+    settlementPriceRaw: rawText(item.settlementPrice),
   }));
 }
 
@@ -250,10 +365,57 @@ export interface SecuritiesSummary {
   totalDealValue: number;
   openInterest: number;
   settlementPrice: number;
-  /** Not sent by `securitiesSummary` (stays undefined); use `getMasterData()`. */
+  /**
+   * @deprecated The server does not send this field in `securitiesSummary`, so it stays
+   * `undefined`. Use `ceiling` of `getMasterData()`. Kept for compatibility.
+   */
   ceiling?: number;
+  /**
+   * @deprecated The server does not send this field in `securitiesSummary`, so it stays
+   * `undefined`. Use `floor` of `getMasterData()`. Kept for compatibility.
+   */
   floor?: number;
+  /**
+   * @deprecated The server does not send this field in `securitiesSummary`, so it stays
+   * `undefined`. Use `refPrice` of `getMasterData()`. Kept for compatibility.
+   */
   refPrice?: number;
+  /**
+   * Raw text companions of the price/value fields above, exactly as the server sent them (a JSON
+   * number is converted to its text). `""` when the field is missing or null. Use these (or a decimal
+   * library) when you need exact decimal precision: the `number` fields are approximate.
+   * Always set by the SDK; optional only so that user-built literals of this type keep compiling.
+   */
+  /** Text of the server's `priceChange`. */
+  priceChangeRaw?: string;
+  /** Text of the server's `priceChangePercentage`. */
+  priceChangePercentRaw?: string;
+  /** Text of the server's `open`. */
+  openPriceRaw?: string;
+  /** Text of the server's `high`. */
+  highPriceRaw?: string;
+  /** Text of the server's `low`. */
+  lowPriceRaw?: string;
+  /** Text of the server's `close`. */
+  closePriceRaw?: string;
+  /** Text of the server's `average`. */
+  averagePriceRaw?: string;
+  /** Text of the server's `totalMatchValue`. */
+  totalMatchValueRaw?: string;
+  /** Text of the server's `totalTradeBuy`. */
+  totalTradeBuyRaw?: string;
+  /** Text of the server's `totalTradeSell`. */
+  totalTradeSellRaw?: string;
+  /** Text of the server's `totalForeignBuyValue`. */
+  totalForeignBuyValueRaw?: string;
+  /** Text of the server's `totalForeignSellValue`. */
+  totalForeignSellValueRaw?: string;
+  /** Text of the server's `totalDealValue`. */
+  totalDealValueRaw?: string;
+  /** Text of the server's `openInterest`. */
+  openInterestRaw?: string;
+  /** Text of the server's `settlementPrice`. */
+  settlementPriceRaw?: string;
 }
 
 export function securitiesSummaryFromList(data: Dict[]): SecuritiesSummary[] {
@@ -286,6 +448,21 @@ export function securitiesSummaryFromList(data: Dict[]): SecuritiesSummary[] {
     ceiling: toOptFloat(item.ceiling),
     floor: toOptFloat(item.floor),
     refPrice: toOptFloat(item.refPrice),
+    priceChangeRaw: rawText(item.priceChange),
+    priceChangePercentRaw: rawText(item.priceChangePercentage),
+    openPriceRaw: rawText(item.open),
+    highPriceRaw: rawText(item.high),
+    lowPriceRaw: rawText(item.low),
+    closePriceRaw: rawText(item.close),
+    averagePriceRaw: rawText(item.average),
+    totalMatchValueRaw: rawText(item.totalMatchValue),
+    totalTradeBuyRaw: rawText(item.totalTradeBuy),
+    totalTradeSellRaw: rawText(item.totalTradeSell),
+    totalForeignBuyValueRaw: rawText(item.totalForeignBuyValue),
+    totalForeignSellValueRaw: rawText(item.totalForeignSellValue),
+    totalDealValueRaw: rawText(item.totalDealValue),
+    openInterestRaw: rawText(item.openInterest),
+    settlementPriceRaw: rawText(item.settlementPrice),
   }));
 }
 

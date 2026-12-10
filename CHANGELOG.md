@@ -14,9 +14,32 @@ Units: every duration the SDK defines is **milliseconds** and its name ends in `
 ## 3.4.2 - 2026-12-07
 
 This release changes some **default behaviour** (see "Changed", marked **DEFAULT CHANGE**) and makes several
-parsers fail closed. Everything else is additive. Not yet verified against a live server.
+parsers fail closed. Two methods that always threw are removed (see "Removed"); everything else is additive.
+Not yet verified against a live server; this includes the OHLC file download below.
 
 ### Added
+- **OHLC file download (Node only)**: four new `MarketDataService` methods that ask the server for download links and save the Parquet
+  files to a directory: `downloadOhlcByDate(symbol, timeframe, date, destDir, options?)`,
+  `downloadOhlcByRange(symbol, timeframe, fromDate, toDate, destDir, options?)`,
+  `downloadOhlcByYear(symbol, timeframe, year, destDir, options?)` and `downloadOhlcDailyHistory(symbol, destDir, options?)`.
+  All return `Promise<OhlcFile[]>`.
+  - `timeframe` is `1m` or `15m` (`Timeframe` member or the string); 1d is only available through `downloadOhlcDailyHistory`.
+    Dates are `YYYY/MM/DD`; `toDate`, `date` and a `year` in the future are refused (today is counted in Vietnam time).
+  - Files come whole: a week (1m), a month (15m) or the whole history (1d), so they can hold rows outside the range you asked for.
+    The SDK does not read Parquet; filter the rows yourself. No data in the range gives `[]`.
+  - Files are downloaded one after another. An existing file is kept unless `overwrite: true`. The first error stops the call;
+    files that were finished stay on disk and no partial result is returned.
+  - The download link carries a token, so the SDK never logs it, never puts it in an error or a result, and never follows a redirect.
+    The access token goes only to a host allowed by the link check.
+- **`OhlcFile`** (exported type): `{ path, symbol, timeframe, periodStart, periodEnd, sizeBytes, alreadyExisted }`.
+  `periodStart` / `periodEnd` are `YYYY-MM-DD` strings, or `null` for the 1d history.
+- **`OhlcDownloadOptions`** (exported type, all optional): `overwrite` (default `false`), `signal` (`AbortSignal`),
+  `maxFileBytes` (default 2 GiB), `maxRequests` (default 60), `fileTimeoutMs` (default 30 minutes, the total time for one file
+  including retries). An unknown key throws `ValidationError`.
+- **`Config.downloadHosts`** (`string[]`, at most 16 entries, each `host` or `host:port`, default empty): extra hosts that a
+  download link may point to. By default only the host of `apiUrl` is accepted, and an IP literal only when it is listed here.
+  An invalid entry throws `ValidationError` from the `Config` constructor, and the message never contains the value.
+  It is a `Config` setting only, not an option of a single call.
 - **REST GET retry setting `maxGetRetries`** (see the DEFAULT CHANGE under Changed): integer 0-10, default 3, `0` turns it off.
   `undefined` or `null` means the default; any other value (negative, a fraction, above 10, a non-number) throws `ValidationError`
   from the `Config` constructor, and the message never contains the value. `RequestOptions.retry: false` on a GET turns off every
@@ -92,6 +115,19 @@ parsers fail closed. Everything else is additive. Not yet verified against a liv
   The existing `number` fields are unchanged and approximate; use the `...Raw` text (or a decimal library) when you need exact decimals.
   A JSON number from the server is converted to its text, and digits that `JSON.parse` already rounded cannot be recovered. They are optional in the type, although the SDK always sets them.
 - `PortfolioMessage.floatingPL` and `tradingPL` (the wire names), with the same values as the old `floatingPl` / `tradingPl` (deprecated, see below).
+- **DEBUG log of REST requests and responses (masked)**: with `logLevel: 'debug'` every REST call prints one request line and one response line
+  through the SDK logger (method, path, query, headers, body, status, `ms`, size, and the server's request / trace id when it is a plain id).
+  At any other level (default `INFO`) nothing extra is printed and no masking work is done. Headers are shown by allowlist (others show their
+  name only; `Authorization` is `Bearer [redacted]`); passwords, API keys and secrets, tokens, OTP / PIN, signatures, cookies, customer
+  identity fields, `clientId`, `deviceId` and `username` are replaced by `[redacted]`; account numbers keep the last 3 characters (`***789`);
+  bodies of `/api/v3/auth/` calls are `[redacted: auth body]`; `code` is hidden only in the request body of `/api/v3/trading/` calls.
+  Each field is cut to 4096 bytes after masking (`[truncated N bytes]`), a body above 4 MiB is skipped, and masking is capped at 250 ms
+  per line. It fails closed: a field that cannot be masked, or JSON that does not parse and holds a sensitive word, shows
+  `[redacted: unable to log body]`. An OHLC file download prints one pair of lines per request, tagged `[seg i/N]`, `[file k/M]` and `try=k`;
+  the listing step is masked in full (`dataLink` is always `[redacted]`) and the download step shows metadata only (no link, headers, body or file name).
+  **DEBUG logs contain business data such as order contents and balances even though secrets are masked; do not enable DEBUG in production,
+  and treat DEBUG logs as sensitive.** Masking is a safety net with known limits (deeply escaped JSON in a query or path, double-escaped keys,
+  broken JSON syntax in a query, path or header, over-masking of prose such as `Bearer of good news`, free text `Token <v>`, `ApiKey <v>` or `Digest <v>` without `:` or `=` left unmasked, and the host and path of a URL echoed in text left visible); see AGENT.md section 2.3.
 
 ### Changed
 - **DEFAULT CHANGE: REST GET requests are retried by default.** A GET is now retried up to 3 times (at most 4 calls) on HTTP 502 /
@@ -158,11 +194,17 @@ parsers fail closed. Everything else is additive. Not yet verified against a liv
 - **Batch limits.** The SDK default `maxBatchOrders` is **20** (unchanged). The server code default (`OrderConfig.MaxBatchOrderCount`) is **50**,
   set per environment, and the production value is not confirmed. Set `maxBatchOrders` yourself if you need another size. Whether
   the SDK default should change is left to the person with authority and has not been decided.
-- `downloadOhlc1Minute` / `downloadOhlc1Day` stay unimplemented and still throw. The old comment "the server has no `data/file` endpoint" was wrong: the server has
-  `GET data/file` and `GET data/download`; this SDK does not support them yet.
+- The old comment "the server has no `data/file` endpoint" was wrong: the server has `GET data/file` and `GET data/download`.
+  The SDK now uses them for the OHLC file download (see Added).
 - `OrderStatusMessage.notifyId` / `OrderMatchMessage.notifyId` are now `"0"` when the server sends 0 (they were `""`); null or missing is still `""`. For a boolean, `NaN`, `Infinity`, an object or an array, `notifyId` (order status, order match and portfolio) is `""`.
 - `RestClient` is exported from the package entry and its second constructor argument is marked `@internal` (a hook for tests, such as
   sleep and jitter). It is not part of the stable API; do not use it in applications. The `.d.ts` still shows it because `stripInternal` is not set.
+- **Security: errors from the OHLC file download are cleaned.** In the listing step (`GET data/file`) and the download step, the server's
+  text is cleaned before it goes into an error: the message, `responseBody` and `cause` no longer contain `Bearer <value>`, `token=<value>`
+  or a link that the server echoed back (the listing step drops `cause`). The class, code and status of the error are unchanged.
+  `error.headers` of a listing-step error still holds the server's response headers as received, with the same patterns cleaned inside
+  the values; a bare value in a header (no `Bearer ` or `token=` prefix) is not removed, so do not log or forward it. The download step keeps only a
+  `retry-after` header.
 
 ### Fixed
 - A `{"code":403}` refusal frame on the stream WebSocket was reported as a 401 `AuthenticationError`; it is now a `ForbiddenError` with status 403.
@@ -192,8 +234,15 @@ parsers fail closed. Everything else is additive. Not yet verified against a liv
 - `SecuritiesInfo.index` and `SecuritiesSummary.ceiling` / `floor` / `refPrice` are marked `@deprecated`: the server does not send them, so
   they are always `undefined`. Use `iIndex` for the index code of a security and `getMasterData()` for ceiling, floor and reference price.
 
+### Removed
+- `MarketDataService.downloadOhlc1Minute(symbol)` and `downloadOhlc1Day(symbol)`. They were never implemented and always threw an
+  error. They are gone, with no alias: code that still calls them now fails with "is not a function" (and a type error if you use
+  TypeScript). Use `downloadOhlcByDate` / `downloadOhlcByRange` / `downloadOhlcByYear` (1m, 15m) or `downloadOhlcDailyHistory` (1d).
+
 ### Notes
 - Version: `package.json` and `src/version.ts` are 3.4.2. Read the DEFAULT CHANGE items above before upgrading.
+- The OHLC file download has not been verified against a live server. The Parquet schema (column names and types) is not
+  described here: take it from the data provider.
 - Upgrading, trading WebSocket signatures: with the default `signatureEncoding: 'auto'` a command is signed hex and is sent once. If you
   relied on the old fallback (base64 first, then one resend in hex), nothing is re-sent any more: a 401006 / 401008 / 401013 error now
   means that command was not executed and was not retried, so check `Config.privateKey` and send it again yourself if needed. If you set
@@ -398,4 +447,4 @@ parsers fail closed. Everything else is additive. Not yet verified against a liv
 - `placeFco` of the experimental trading WS takes `{ kind, params }` (`'gtd' | 'stop' | 'trailingStop' | 'oco' |
   'bullBear'`) because the TypeScript params interfaces cannot be told apart at runtime (Python dispatches on the class).
 - `getOpenDerivativePositions` / `getClosedDerivativePositions` return `[]` where Python raises when the server omits the list.
-- Bulk OHLC download (`downloadOhlc*`: the server has no `data/file` endpoint yet) and `fcoEvent` streaming. (Superseded in 3.4.2: the server does have `GET data/file` and `GET data/download`, the SDK still does not support them; `StreamingType.FCO_ORDER` (`fcoEvent`) exists. See 3.4.2 above.)
+- Bulk OHLC download (`downloadOhlc*`: the server has no `data/file` endpoint yet) and `fcoEvent` streaming. (Superseded in 3.4.2: the server does have `GET data/file` and `GET data/download`, and the SDK now has four file-download methods, `downloadOhlcByDate`, `downloadOhlcByRange`, `downloadOhlcByYear` and `downloadOhlcDailyHistory`; the old `downloadOhlc1Minute` / `downloadOhlc1Day` are removed, with no alias; `StreamingType.FCO_ORDER` (`fcoEvent`) exists. See 3.4.2 above.)

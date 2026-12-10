@@ -94,6 +94,14 @@ export interface ConfigOptions {
   otpPollMaxWaitMs?: number;
   /** Logging level (DEBUG, INFO, WARNING, ERROR, CRITICAL). */
   logLevel?: string;
+  /**
+   * Extra hosts the OHLC file download link may point to, each `host` or `host:port` (ASCII; an
+   * IPv6 literal in brackets). By default only the host of `apiUrl` is accepted, and an IP literal
+   * only when listed here; the access token is sent to no other host. At most 16 entries; empty
+   * by default. An entry with a scheme, path, userinfo, whitespace or control character, or a
+   * non-string, throws `ValidationError` from the constructor; the value is never echoed.
+   */
+  downloadHosts?: readonly string[];
 }
 
 const OPTION_NAMES: ReadonlySet<string> = new Set([
@@ -118,7 +126,43 @@ const OPTION_NAMES: ReadonlySet<string> = new Set([
   'otpPollIntervalMs',
   'otpPollMaxWaitMs',
   'logLevel',
+  'downloadHosts',
 ]);
+
+const MAX_DOWNLOAD_HOSTS = 16;
+const MAX_DOWNLOAD_HOST_LENGTH = 255;
+const DOWNLOAD_HOST_RE =
+  /^(?:[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?|[[0-9A-Fa-f:.]{2,45}])(?::[0-9]{1,5})?$/;
+
+/**
+ * Validate `downloadHosts`: undefined or null mean none; otherwise an array of at most 16 entries,
+ * each `host` or `host:port` (ASCII only). The message is fixed and never contains a value.
+ */
+function validDownloadHosts(value: unknown): readonly string[] {
+  if (value === undefined || value === null) return Object.freeze([]);
+  const fail = (): ValidationError =>
+    new ValidationError(
+      `downloadHosts must be an array of at most ${MAX_DOWNLOAD_HOSTS} entries, each "host" or "host:port" (no scheme, path, userinfo or whitespace)`,
+    );
+  if (!Array.isArray(value) || value.length > MAX_DOWNLOAD_HOSTS) throw fail();
+  const out: string[] = [];
+  for (const entry of value as unknown[]) {
+    if (typeof entry !== 'string' || entry.length === 0 || entry.length > MAX_DOWNLOAD_HOST_LENGTH) throw fail();
+    if (!DOWNLOAD_HOST_RE.test(entry)) throw fail();
+    const portAt = entry.lastIndexOf(':');
+    if (portAt > entry.lastIndexOf(']') && !entry.endsWith(']')) {
+      const port = Number(entry.slice(portAt + 1));
+      if (!Number.isInteger(port) || port < 1 || port > 65535) throw fail();
+    }
+    try {
+      if (new URL(`https://${entry}`).hostname === '') throw fail();
+    } catch {
+      throw fail();
+    }
+    out.push(entry);
+  }
+  return Object.freeze(out);
+}
 
 const MAX_ACCEPT_LANGUAGE_LENGTH = 35;
 const ACCEPT_LANGUAGE_RE = /^[A-Za-z0-9-]+$/;
@@ -189,6 +233,8 @@ export class Config {
   readonly otpPollIntervalMs: number;
   readonly otpPollMaxWaitMs: number;
   readonly logLevel: string;
+  /** Extra hosts the OHLC download link may point to (validated; empty by default). */
+  readonly downloadHosts: readonly string[];
 
   constructor(options: ConfigOptions = {}) {
     const unknown = Object.keys(options).filter((key) => !OPTION_NAMES.has(key));
@@ -219,6 +265,7 @@ export class Config {
     this.otpPollIntervalMs = options.otpPollIntervalMs ?? DEFAULT_OTP_POLL_INTERVAL_MS;
     this.otpPollMaxWaitMs = options.otpPollMaxWaitMs ?? DEFAULT_OTP_POLL_MAX_WAIT_MS;
     this.logLevel = options.logLevel ?? 'INFO';
+    this.downloadHosts = validDownloadHosts(options.downloadHosts);
   }
 
   /** The options this Config was built from, to derive a changed copy without mutating it. */
@@ -245,6 +292,7 @@ export class Config {
       otpPollIntervalMs: this.otpPollIntervalMs,
       otpPollMaxWaitMs: this.otpPollMaxWaitMs,
       logLevel: this.logLevel,
+      downloadHosts: this.downloadHosts,
     };
   }
 
@@ -324,6 +372,7 @@ export class Config {
       otpPollIntervalMs: this.otpPollIntervalMs,
       otpPollMaxWaitMs: this.otpPollMaxWaitMs,
       logLevel: this.logLevel,
+      downloadHosts: this.downloadHosts,
     };
   }
 

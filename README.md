@@ -73,11 +73,12 @@ const config = new Config({
 | `maxBatchOrders` | `number` | `20` | Số lệnh tối đa cho một batch (`placeBatchOrders` / `cancelBatchOrders`). Mặc định của SDK là 20; code server mặc định 50 (cấu hình theo môi trường), giá trị production chưa được xác nhận. Có đổi mặc định của SDK hay không do người có thẩm quyền quyết, chưa quyết |
 | `userAgent` | `string` | *(UA trình duyệt)* | User-Agent cho HTTP, WebSocket và payload lệnh |
 | `acceptLanguage` | `string` | — | Tuỳ chọn. Một language tag (`vi`, `en`, `en-US`: chữ/số ASCII và `-`, tối đa 35 ký tự), gửi trong header `Accept-Language` của mọi REST request (GET/POST/PUT/DELETE); server tìm `vi`, không thì trả tiếng Anh. Chuỗi rỗng = không đặt. Giá trị khác (có khoảng trắng, ký tự điều khiển, `,`, `;`, `_`, `*`, không phải chuỗi...) ném `ValidationError` ngay ở `new Config` / `new Auth`, thông điệp không in lại giá trị. Không áp dụng cho WebSocket |
+| `downloadHosts` | `string[]` | `[]` | Tuỳ chọn. Các host bổ sung mà link tải file OHLC được phép trỏ tới, mỗi mục `host` hoặc `host:port` (không scheme/đường dẫn/userinfo/khoảng trắng; tối đa 16). Chỉ cần khi máy chủ tải khác host của `apiUrl`. Rỗng: chỉ nhận host của `apiUrl`, IP literal chỉ khi được liệt kê. Mục sai ném `ValidationError` ở `new Config`, thông điệp không in lại giá trị. Xem mục 3.1 |
 | `autoReconnect` | `boolean` | `true` | Tự kết nối lại streaming khi rớt |
 | `otpPollIntervalMs` | `number` | `5000` | Millisecond giữa các lần poll Smart OTP |
 | `otpPollMaxWaitMs` | `number` | `60000` | Tổng millisecond chờ user approve Smart OTP |
 | `proxy` | `string` | — | Proxy cho HTTP. **Không** áp dụng cho WebSocket (thư viện `ws` không hỗ trợ proxy) |
-| `logLevel` | `string` | `"INFO"` | `DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL` |
+| `logLevel` | `string` | `"INFO"` | `DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL` (không phân biệt hoa thường). `DEBUG` còn in log request/response REST đã che thông tin nhạy cảm (xem mục 8). Log DEBUG chứa dữ liệu nghiệp vụ như nội dung lệnh và số dư dù bí mật đã được che; không bật DEBUG ở production và coi log DEBUG là dữ liệu nhạy cảm |
 
 URL bỏ trống hoặc rỗng sẽ dùng mặc định; URL WebSocket phải là `wss://`. Truyền option không tồn tại sẽ ném `ConfigurationError`. `new Auth(config)` không sửa `config` bạn đưa vào. `Config`, `Token` và exception không in secret (`apiSecret`, `privateKey`, token đều bị che), nhưng đừng tự log chúng.
 
@@ -300,6 +301,10 @@ Truy cập qua `data.marketData` (client `Data`).
 | | `getOhlc1MonthHistorical(...)` | Ngừng hỗ trợ: ném `ValidationError` |
 | **OHLC mọi trang** | `iterOhlc(symbol, timeframe, from?, to?, size?)` | Async generator, tự lật trang |
 | | `getOhlcAll(symbol, timeframe, from?, to?, size?, ascending?)` | Gom toàn bộ nến trong khoảng |
+| **Tải file OHLC** (chỉ Node) | `downloadOhlcByDate(symbol, timeframe, date, destDir, options?)` | Tải file Parquet phủ một ngày |
+| | `downloadOhlcByRange(symbol, timeframe, fromDate, toDate, destDir, options?)` | Tải file phủ một khoảng ngày |
+| | `downloadOhlcByYear(symbol, timeframe, year, destDir, options?)` | Tải file của cả một năm |
+| | `downloadOhlcDailyHistory(symbol, destDir, options?)` | Tải một file nến ngày chứa toàn bộ lịch sử |
 | **Chỉ số** | `getIndexes()` | Tất cả chỉ số |
 | | `getIndexesByBoard(board)` | Chỉ số theo sàn |
 | **Index Summary** | `getIndexSummary(index)` | Summary chỉ số hiện tại |
@@ -377,7 +382,90 @@ const all = await data.marketData.getOhlcAll("SSI", "1D", "2026/01/01", "2026/03
 
 `from`/`to` chỉ có ngày thì SDK tự bổ sung `00:00:00` / `23:59:59` (server trả 400213 với ngày trần). `page`/`size` < 1 bị từ chối ngay ở client. `getSecuritiesSummary` và `getMasterData` tự đi theo `pagesCount`.
 
-**Tải file dữ liệu (chưa hỗ trợ):** `downloadOhlc1Minute` / `downloadOhlc1Day` vẫn chưa được cài đặt và luôn ném lỗi. Server CÓ hai endpoint cho việc này, `GET data/file` (liệt kê file) và `GET data/download` (tải file), nhưng SDK này chưa hỗ trợ cả hai. Câu cũ "server chưa có data/file" là sai.
+**Tải file OHLC (Parquet, chỉ chạy trên Node):** từ 3.4.2 có 4 method tải file nến về thư mục trên máy. SDK tự xin link tải (`GET data/file`) rồi tải từng file (`GET data/download`); SDK **không đọc** file Parquet. Hai hàm cũ `downloadOhlc1Minute` / `downloadOhlc1Day` (vốn luôn báo lỗi chưa cài đặt) đã bị gỡ hẳn, không còn alias.
+
+| Method | Mô tả |
+|--------|-------|
+| `downloadOhlcByDate(symbol, timeframe, date, destDir, options?)` | File phủ một ngày |
+| `downloadOhlcByRange(symbol, timeframe, fromDate, toDate, destDir, options?)` | File phủ một khoảng ngày |
+| `downloadOhlcByYear(symbol, timeframe, year, destDir, options?)` | File của cả một năm (năm hiện tại cắt tại hôm nay, giờ Việt Nam) |
+| `downloadOhlcDailyHistory(symbol, destDir, options?)` | Một file nến ngày (1d) chứa toàn bộ lịch sử |
+
+Cả 4 trả `Promise<OhlcFile[]>`, file cũ nhất trước; không có dữ liệu thì trả mảng rỗng.
+
+```typescript
+import { Timeframe } from '@ssi.developer/ssi-sdk';
+
+const dir = './ohlc'; // tự tạo nếu chưa có
+
+// Nến 1 phút quanh một ngày (trả về nguyên file của tuần chứa ngày đó)
+const byDate = await data.marketData.downloadOhlcByDate("SSI", Timeframe.MINUTE_1, "2026/11/10", dir);
+
+// Nến 15 phút theo khoảng ngày; chuỗi "15m" cũng được nhận; ghi đè file đã có
+const byRange = await data.marketData.downloadOhlcByRange("SSI", "15m", "2026/10/01", "2026/11/30", dir, { overwrite: true });
+
+// Cả năm 2025, giới hạn tối đa 20 request
+const byYear = await data.marketData.downloadOhlcByYear("SSI", Timeframe.MINUTE_15, 2025, dir, { maxRequests: 20 });
+
+// Lịch sử nến ngày, tự hủy sau 10 phút
+const daily = await data.marketData.downloadOhlcDailyHistory("SSI", dir, { signal: AbortSignal.timeout(10 * 60_000) });
+
+for (const f of byDate) {
+  console.log(f.path, f.periodStart, f.periodEnd, f.sizeBytes, f.alreadyExisted);
+}
+```
+
+**Đầu vào:**
+- `symbol`: 1-12 chữ cái/chữ số ASCII. `timeframe`: chỉ `1m` và `15m` (`Timeframe.MINUTE_1` / `Timeframe.MINUTE_15` hoặc chuỗi `"1m"` / `"15m"`) cho 3 method theo ngày/khoảng/năm; nến 1d chỉ qua `downloadOhlcDailyHistory`.
+- Ngày là ngày có thật, định dạng `YYYY/MM/DD`. `date`/`toDate` ở tương lai (so với hôm nay giờ Việt Nam) và `year` ở tương lai bị từ chối bằng `ValidationError`, `fromDate` không được sau `toDate`. `destDir` phải là chuỗi không rỗng (không chỉ khoảng trắng). Đầu vào sai ném `ValidationError` trước khi tải.
+- Khoảng nến 1 phút được SDK chia thành các request tối đa 2 tháng; khoảng cần quá `maxRequests` request bị từ chối ngay.
+
+**`options` (`OhlcDownloadOptions`, đều tuỳ chọn; khóa lạ bị từ chối bằng `ValidationError`):**
+
+| Tuỳ chọn | Kiểu | Mặc định | Mô tả |
+|----------|------|----------|-------|
+| `overwrite` | `boolean` | `false` | `true` thì tải lại và thay file đã có |
+| `signal` | `AbortSignal` | — | Hủy giữa chừng (lỗi `SSIError` mã `ERR_CANCELED`), file tạm được xoá |
+| `maxFileBytes` | `number` | 2 GiB | Kích thước tối đa mỗi file (số nguyên >= 1, byte) |
+| `maxRequests` | `number` | `60` | Số request `data/file` tối đa để phủ khoảng ngày đã yêu cầu (số nguyên >= 1); khoảng cần nhiều hơn bị từ chối trước khi gọi. Request xin lại link khi retry không tính vào số này |
+| `fileTimeoutMs` | `number` | 30 phút | Hạn chót TỔNG cho một file, tính cả retry (số nguyên >= 1, millisecond) |
+
+**Kết quả `OhlcFile` (7 trường, không chứa link hay token):** `path` (đường dẫn tuyệt đối), `symbol` (chữ hoa), `timeframe`, `periodStart` / `periodEnd` (chuỗi `YYYY-MM-DD` ngày đầu và ngày cuối mà FILE phủ, hoặc `null` với 1d), `sizeBytes`, `alreadyExisted` (`true` khi file đã có sẵn và `overwrite` là `false` nên không tải).
+
+**Cần biết khi dùng:**
+- File trả về NGUYÊN theo tuần (1m, thứ Hai đến Chủ nhật), theo tháng (15m) hoặc toàn lịch sử (1d). Vì vậy file có thể chứa dữ liệu ngoài khoảng bạn yêu cầu; bạn tự lọc.
+- Mặc định KHÔNG ghi đè file đã có. Với kỳ hiện tại (tuần/tháng chưa kết thúc) điều đó giữ lại bản cũ, thiếu dữ liệu mới; dùng `overwrite: true` để làm mới.
+- Tên file: `<MÃ>_1m_<DDMMYYYY>.parquet`, `<MÃ>_15m_<MMYYYY>.parquet`, `<MÃ>.parquet` (1d). File được ghi với quyền `0o600` (chỉ có hiệu lực trên Unix).
+- Tải lần lượt từng file. Lỗi giữa chừng dừng ngay và KHÔNG trả kết quả một phần; file đã tải xong vẫn nằm trên đĩa, chạy lại với `overwrite: false` sẽ tiếp tục phần còn lại. File tạm `.part` có thể còn sót nếu tiến trình bị kill.
+- Chỉ chạy trên Node (dùng `node:fs`), không chạy trên trình duyệt.
+- Tính năng chưa được kiểm chứng với server thật.
+
+**Cấu hình `downloadHosts`:** link tải mặc định chỉ được trỏ tới host của `apiUrl`. Nếu máy chủ tải file khác host API thì liệt kê host đó trong `Config`, mỗi mục là `host` hoặc `host:port` (không scheme, đường dẫn, userinfo hay khoảng trắng; tối đa 16; mặc định rỗng). IP literal chỉ được chấp nhận khi có trong danh sách này. Đây là cấu hình của `Config`, không phải option từng lời gọi.
+
+```typescript
+const config = new Config({ /* ... */ downloadHosts: ["files.example.com", "files2.example.com:8443"] }); // ví dụ
+```
+
+**Bảo mật:** link tải chứa token nên SDK không bao giờ in/ghi link (không đưa vào log, lỗi hay kết quả); chỉ gửi access token tới host hợp lệ (host của `apiUrl` hoặc mục trong `downloadHosts`), link phải là `https` (trừ khi `apiUrl` của `Config` là `http`, dùng cho thử nghiệm cục bộ); không theo redirect. Bạn cũng đừng tự log hay lưu link.
+
+**Lỗi:**
+
+| Lỗi | Khi nào |
+|-----|---------|
+| `ValidationError` | Đầu vào hoặc option sai; `destDir` không dùng được (không phải thư mục, không ghi được); đích đã tồn tại mà không phải file thường; mục `downloadHosts` sai |
+| `APIError` / `SSIError` | Lỗi API, mạng, link/phản hồi sai dạng (kể cả `files` thiếu hoặc `null`), redirect, file quá lớn hoặc rỗng, lỗi TLS (không retry), hết hạn chót `fileTimeoutMs` (là lỗi cuối, không retry), hủy bằng `signal` (`ERR_CANCELED`) |
+| `SSIError` mã `FILE_WRITE_FAILED` / `DEST_OUTSIDE` | Lỗi ghi file cục bộ (ghi, đầy đĩa hoặc đưa file vào đúng chỗ thất bại) / đường dẫn đích thoát khỏi `destDir`. Đây không phải `ValidationError` |
+| HTTP `401` (`AuthenticationError`) | Chưa có access token hoặc server từ chối token ở bước tải: không retry |
+| Mã server `403214` (`ForbiddenError`) | Token bị từ chối: thử lại 1 lần với link mới cho file đó, vẫn lỗi thì ném |
+| Mã server `429212` (`RateLimitError`) | Quá nhiều lượt tải song song: chờ (theo `Retry-After`, không có thì 1 giây nhân đôi; hơn 30 giây thì ném lỗi) rồi dùng lại link; tối đa 3 lần thử |
+| Mã server `404214` (`APIError`) | Không có file: không retry |
+| Mã server `503207` (`APIError`) | Server chưa kiểm được trạng thái token: chờ ngắn, xin link mới và thử lại; tối đa 3 lần thử |
+
+Lỗi ở bước tải chỉ giữ thông điệp đã lọc và header `retry-after`.
+
+Ở cả hai bước (liệt kê `GET data/file` và tải file), văn bản do server trả về được làm sạch trước khi đưa vào lỗi: thông điệp, `responseBody` và `cause` không chứa `Bearer <giá trị>`, `token=<giá trị>` hay link mà server phản chiếu lại (bước liệt kê bỏ `cause`). Ngoại lệ: `error.headers` của lỗi ở bước liệt kê vẫn giữ nguyên các header server trả về, chỉ làm sạch các mẫu trên bên trong giá trị (giá trị trần không có tiền tố `Bearer ` hoặc `token=` thì vẫn còn). Đừng log hay chuyển tiếp `error.headers` của bước này.
+
+**Tự lọc dữ liệu trong file Parquet:** SDK không đọc Parquet, bạn tự đọc file rồi lọc theo thời gian. Có thể dùng một thư viện đọc Parquet cho Node (ví dụ `hyparquet` hoặc `parquetjs`) hoặc công cụ khác đọc được Parquet. Tên và kiểu các cột (kể cả cột thời gian): xem schema do nhà cung cấp dữ liệu cung cấp; tài liệu này không nêu vì chưa được xác minh. Dùng `periodStart` / `periodEnd` để biết file phủ khoảng nào.
 
 ### 3.2. Danh sách chỉ số thị trường
 
@@ -1008,6 +1096,67 @@ const auth = new Auth({
 - `POST`/`PUT`/`DELETE`/`PATCH` (xác thực, OTP, đặt/sửa/huỷ lệnh, FCO) chỉ gửi **một lần**. Riêng request không phải `GET` mà bạn đặt `retry: true` tường minh (SDK không dùng) vẫn replay timeout như cũ.
 - `RequestOptions.signal` (`AbortSignal`, tuỳ chọn) của `RestClient.request` huỷ call và dừng chờ retry của `GET` (lỗi `SSIError` code `ERR_CANCELED`); thời gian chờ sau HTTP 429 không bị ngắt.
 - SDK đọc header `X-RateLimit-Limit` / `X-RateLimit-Remaining` của server để giảm tốc (không bao giờ vượt `rateLimitPerSecond`). Gặp HTTP 429 trên `GET` thì chờ theo `Retry-After` (tối đa 3 lần, mỗi lần không quá 30 giây) rồi mới ném `RateLimitError`. Số liệu gần nhất: `auth.restClient.rateLimit`.
+
+### Log DEBUG request/response REST
+
+**Cảnh báo: log DEBUG chứa dữ liệu nghiệp vụ như nội dung lệnh và số dư dù bí mật đã được che; không bật DEBUG ở production và coi log DEBUG là dữ liệu nhạy cảm.**
+
+```typescript
+import { Config } from "@ssi.developer/ssi-sdk";
+
+const config = new Config({
+  clientId: process.env.SSI_CLIENT_ID ?? "",
+  apiKey: process.env.SSI_API_KEY ?? "",
+  apiSecret: process.env.SSI_API_SECRET ?? "",
+  logLevel: "debug", // chỉ để gỡ lỗi ở môi trường không phải production
+});
+```
+
+- **Bật**: `logLevel: "debug"` (không phân biệt hoa thường). Mặc định (`INFO`) và các mức khác không in thêm gì và không tốn chi phí che dữ liệu. Chỉ áp dụng cho REST, không áp dụng cho WebSocket. Log ghi qua logger của SDK (stderr).
+- **Định dạng**: mỗi lần gọi có một dòng request và một dòng response, mỗi dòng nằm trên đúng một dòng:
+
+  ```
+  --> [tag]METHOD /đường-dẫn query="a=b" headers={...} body=... size=N [try=k]
+  <-- [tag]METHOD /đường-dẫn status=200 ms=N size=N headers={...} body=... [try=k]
+  <-- [tag]METHOD /đường-dẫn error=TênLớpLỗi ms=N [try=k]
+  ```
+
+  Dòng ví dụ (giá trị giả):
+
+  ```
+  --> POST /api/v3/trading/order query=- headers={"Accept":"application/json","Authorization":"Bearer [redacted]","Content-Type":"application/json","User-Agent":"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36","X-Custom":"[redacted]"} body={"account":"***789","code":"[redacted]","symbol":"VN30F1M","side":"B","price":1250.5,"qty":2} size=92
+  <-- POST /api/v3/trading/order status=200 ms=41 size=75 headers={"connection":"keep-alive","content-length":"75","content-type":"application/json","date":"Tue, 06 Jan 2026 03:00:00 GMT","keep-alive":"[redacted]","x-request-id":"req-12345"} body={"code":200,"data":{"account":"***789","orderId":"A1","balance":100000}}
+  ```
+
+  `query=-` / `body=-` là không có. `size` là số byte của body gốc, tính trước khi che (không phải của đoạn đã hiển thị). `size=0` khi không có body, và khi body request bị fail closed (`[redacted: unable to log body]`); với body response bị fail closed thì `size` vẫn là số byte thật. `ms` là thời gian từ lúc gửi request. Mã request/trace của server (`x-request-id`, `x-correlation-id`, `x-trace-id`, `traceparent`) được hiện nếu chỉ gồm chữ, số, `.`, `_`, `:`, `-` (tối đa 128 ký tự), không thì là `[redacted]`. Request lỗi mà không có response chỉ hiện tên lớp lỗi. `try=k` xuất hiện từ lần gửi HTTP thứ hai của cùng một lời gọi (retry GET hoặc thử tải lại).
+- **Tải file OHLC** (nhiều request cho một lời gọi): mỗi request có một cặp dòng riêng, gắn tag `[seg i/N]` (request liệt kê thứ `i` trên `N`) và `[file k/M]` (file thứ `k` trong `M` file của đoạn đó), kèm `try=k` từ lần thử thứ hai:
+
+  ```
+  --> [seg 2/5] GET /api/v3/data/file query="symbol=VN30F1M&timeFrame=1m&fromDate=2025/01/01&toDate=2025/01/31" headers={...} body=- size=0
+  <-- [seg 2/5] GET /api/v3/data/file status=200 ms=41 size=122 headers={...} body={"code":200,"files":[{"date":"2025-01-02","dataLink":"[redacted]"}]}
+  --> [seg 2/5][file 1/3] GET /api/v3/data/download
+  <-- [seg 2/5][file 1/3] GET /api/v3/data/download status=200 ms=830 size=1048576
+  ```
+
+  Bước liệt kê (`GET data/file`) in đầy đủ nhưng đã che, `dataLink` che hoàn toàn. Bước tải chỉ in metadata: method, đường dẫn cố định, `status` hoặc `error=`, `ms`, số byte nhận; không in query, header, body, link hay tên file. Request xin link mới cho một file mang tag `[seg][file]` của file đó và `try=`.
+- **Quy tắc che** (dấu che luôn là `[redacted]`):
+  - Header: chỉ các header trong allowlist hiện giá trị (`content-type`, `content-length`, `accept`, `accept-language`, `user-agent`, `retry-after`, `date`, `connection`, `transfer-encoding`, `content-encoding`, `cache-control`, `x-ratelimit-limit`, `x-ratelimit-remaining`; mỗi giá trị cắt ở 256 ký tự). Header lạ chỉ hiện tên. `Authorization` hiện `Bearer [redacted]` (scheme khác thì `[redacted]`).
+  - Che hoàn toàn theo tên khóa (header, query, khóa JSON, `name=value` trong văn bản; không phân biệt hoa thường, bỏ qua dấu câu; khóa CHỨA các từ này cũng bị che): password, secret, token, key (nên `apiKey`, `privateKey` bị che), signature, otp, pin, session, authorization, cookie, `dataLink`, `transactionId`, định danh khách hàng (`idNumber`, `identity`, `idCard`, `passport`, `cccd`, `cmnd`), `clientId`, `deviceId`, `username`, `accountName`. Vì khớp theo chuỗi con nên khóa vô hại như `mapping` (chứa `pin`) cũng bị che.
+  - Số tài khoản (`account`, `accountNo`, `accountNumber`, `accountId`, `acctNo`, dạng số nhiều, khóa chứa `custody`, đoạn sau `/account/` trong đường dẫn): giữ 3 ký tự cuối, dạng `***789`; từ 3 ký tự trở xuống che hết. Số tài khoản thấy ở request cũng bị che nếu response nhắc lại.
+  - Body của các lời gọi `/api/v3/auth/` (đăng nhập, refresh, OTP), cả request lẫn response: `[redacted: auth body]`.
+  - `code` chỉ bị che ở body request của lời gọi `/api/v3/trading/` (ở đó là OTP); ở response `code` là mã trạng thái nên được hiện.
+  - Văn bản tự do: `Bearer <giá trị>`, `Basic <giá trị>`, `Authorization: <scheme> <thông tin>`, `name=value` và `"name":"value"` với tên nhạy cảm, query và userinfo của URL, chuỗi dạng JWT, và access token, `apiSecret`, `apiKey`, `privateKey` của chính client ở bất kỳ đâu (kể cả dạng mã hóa URL). Các escape (`%XX`, `+`, `\uXXXX`) được giải mã tối đa 3 tầng trước khi kiểm.
+  - Dữ liệu nghiệp vụ KHÔNG bị che: giá, khối lượng, mã chứng khoán, mã lệnh, số dư, nội dung lệnh.
+- **Fail closed**: nếu che một trường bị lỗi, mất quá 250 ms cho một dòng, hoặc JSON lồng sâu hơn 64 tầng thì trường đó hiện `[redacted: unable to log body]` (hoặc `... headers]` / `... query]`; đường dẫn hiện `[redacted]`), không bao giờ in nguyên văn. Body lẽ ra là JSON (content-type JSON, hoặc văn bản bắt đầu bằng `{` / `[`) nhưng không parse được cũng bị ẩn hoàn toàn khi chữ và số của nó (kể cả sau khi giải mã) chứa một từ trong danh sách khóa bị che, khi là request `/api/v3/trading/` mà chứa `code`, hoặc khi nhắc tới tài khoản (`account`, `custody`) mà không che được số nào. JSON hỏng khác được in sau khi che như văn bản thường. Vì vậy body `text/plain` như `[INFO] token=abc` bị ẩn hoàn toàn, còn `INFO token=abc ok` hiện `INFO token=[redacted] ok`. Lỗi bên trong phần log không bao giờ đến được lời gọi của bạn.
+- **Kích thước**: mỗi trường `query`, `headers`, `body` bị cắt ở 4096 byte SAU khi che, kèm `[truncated N bytes]` (N là số byte bị bỏ). Body trên 4 MiB không được quét: `[body skipped: N bytes]`. Body nhị phân là `[binary N bytes]`, stream là `[stream]`.
+- **Giới hạn đã biết** (che dữ liệu là lớp an toàn phụ, không phải bảo đảm tuyệt đối):
+  - JSON lồng trong chuỗi qua nhiều tầng escape (từ khoảng 6 tầng) có thể làm lộ giá trị ở query hoặc đường dẫn.
+  - Khóa viết bằng escape kép (ví dụ `\\u0074oken`) không được nhận ra là `token` ở body.
+  - Cú pháp JSON hỏng ở query, đường dẫn hoặc header (ví dụ `{"token";"V"}`) có thể làm lộ giá trị; ở body thì bị ẩn.
+  - `Bearer` hoặc `Basic` đi trước một từ bị che cả trong văn xuôi thông thường: `the Bearer of good news` hiện `the Bearer [redacted] good news`, `Basic usage of the SDK` hiện `Basic [redacted] of the SDK` (che dư, không che thiếu).
+  - Body `text/plain` bắt đầu bằng `[` hoặc `{` mà có từ nhạy cảm thì bị ẩn hoàn toàn (xem Fail closed).
+  - `Token <giá trị>`, `ApiKey <giá trị>` và `Digest <giá trị>` đứng riêng trong văn bản tự do (cách nhau bằng dấu cách, không có `:` hay `=`) không được che: `Token V` vẫn hiện `Token V`. SDK chỉ nhận ra `Bearer` / `Basic`, `Authorization: <scheme> ...` và dạng `name=value` / `name: value` của tên nhạy cảm.
+  - URL xuất hiện trong văn bản vẫn giữ scheme, host và đường dẫn; chỉ query và userinfo bị bỏ (`https://api.example.test/v3/x/y?token=V` hiện `https://api.example.test/v3/x/y?[redacted]`).
 
 ---
 
